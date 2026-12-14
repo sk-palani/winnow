@@ -42,7 +42,7 @@ sudo dnf install meson ninja-build gcc gcc-c++ clang pkgconf-pkg-config \
 ```sh
 sudo apt update
 sudo apt install meson ninja-build build-essential pkg-config clang \
-  libgtk-4-dev libadwaita-1-dev blueprint-compiler libglib2.0-dev gettext \
+  libgtk-4-dev libadwaita-1-dev blueprint-compiler libglib2.0-dev libsecret-1-dev gettext \
   desktop-file-utils appstream-util libturbojpeg0-dev flatpak-builder
 ```
 
@@ -147,3 +147,13 @@ cargo run -p winnow-cli -- scan ~/some/dir --pretty
 ```
 
 `./scripts/run-app.sh` grants `--filesystem=home` and `--filesystem=xdg-run/gvfsd` so the folder picker works inside the GNOME SDK. Saved setups live in `~/.local/share/winnow/sessions/`.
+
+## Optional features
+
+`elevated` (on by default in `winnow-cli` and `winnow-gtk`) adds the "administrator access" sync: `winnow elevated-scan` run through `pkexec`. It is meant for personal builds. To build without it, for example for a Flatpak/Flathub submission:
+
+```sh
+cargo build --workspace --no-default-features
+```
+
+To remove it from the source for good, delete `crates/winnow-cli/src/elevated.rs`, `crates/winnow-cli/tests/elevated.rs`, `crates/winnow-gtk/src/elevated.rs`, the `#[cfg(feature = "elevated")]` blocks in `crates/winnow-gtk/src/catalog_ui.rs` and `catalog_ui/browse.rs`, the `ElevatedScan` command in `winnow-cli/src/main.rs`, and the `[features]` tables and `libc` dependency.

@@ -148,6 +148,23 @@ SSD/NVMe: 8–16 parallel readers. HDD: one reader per disk, order by inode. `po
 
 ---
 
+### Catalog (disk shadows)
+
+`catalog` (schema, search, verify, health records), `catalog_scan` (live scanner), `detect` (drives and mounting), `health` (SMART). SQLite, WAL, opened per thread.
+
+| Table | Holds |
+|---|---|
+| `disks` | label, filesystem UUID/label/type, drive serial/WWN/model/size |
+| `files` | per disk: path, `dir`, size, mtime, BLAKE3 `hash` (indexed), inode, link count, optional image `phash`, `seen_run` |
+| `dirs` | every folder incl. empty ones: parent, recursive file count and bytes |
+| `symlinks`, `disk_types`, `disk_layout` | links and targets; contents by type; partition table at last scan |
+| `scan_runs`, `scan_issues` | one row per sync with its JSON report; problems found |
+| `health`, `verifies` | SMART snapshots; content verify results |
+
+`Catalog::start_scan` runs a scan on its own thread and returns a `CatalogScanHandle` (pause, resume, cancel) plus an `async_channel` of `CatalogEvent` (`Stage`, `Walk`, `Plan`, `Progress`, `Issue`, terminal `Finished`/`Cancelled`/`Interrupted`). Phases: walk (stat only) → plan (new / changed / unchanged against the stored rows) → read (two threads hash; results flow to one writer that saves every 200 files or 2 s) → save (drop vanished rows via `seen_run`, rebuild `dirs`, types, layout). Schema upgrades run in `catalog_scan::migrate` keyed on `PRAGMA user_version`.
+
+GTK side: `catalog_ui` (Disks page, detail page), `catalog_ui/picker` (detected drives, hot-plug refresh via `gio::VolumeMonitor`), `catalog_ui/scan_view` (the live page and the result).
+
 ## 5. Testing
 
 - Fixtures: identical copies, same-size different content, hard links, symlinks, loops, empty/unreadable/excluded, resized/recompressed/EXIF/rotated images.

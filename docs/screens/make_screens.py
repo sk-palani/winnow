@@ -144,7 +144,16 @@ ICONS = {
     'warning': '<path d="M8 2.2L14.2 13.3H1.8Z"/><path d="M8 6.5V9.3"/><circle cx="8" cy="11.3" r="0.8" fill="currentColor" stroke="none"/>',
     'copy': '<rect x="5" y="5" width="9" height="9" rx="1.5"/><path d="M11 5V3.5C11 2.7 10.3 2 9.5 2H3.5C2.7 2 2 2.7 2 3.5V9.5C2 10.3 2.7 11 3.5 11H5"/>',
     'chip': '<rect x="4" y="4" width="8" height="8" rx="1.5"/><path d="M6 2V4M10 2V4M6 12V14M10 12V14M2 6H4M2 10H4M12 6H14M12 10H14"/>',
-    'star': '<path d="M8 1.8L9.8 5.7L14 6.1L10.8 8.9L11.8 13.1L8 10.9L4.2 13.1L5.2 8.9L2 6.1L6.2 5.7Z" fill="currentColor" stroke="none"/>',
+    'list': '<path d="M5 4H14M5 8H14M5 12H14M2 4H3M2 8H3M2 12H3"/>',
+    'drive': '<rect x="1.5" y="4.5" width="13" height="7.5" rx="2"/><path d="M1.5 9H14.5"/><circle cx="12" cy="10.5" r="0.7" fill="currentColor" stroke="none"/>',
+    'refresh': '<path d="M13.2 8A5.2 5.2 0 1 1 11.6 4.3M13.4 2.2V5.4H10.2"/>',
+    'usb': '<path d="M8 14V3M8 3L6.2 5M8 3L9.8 5M8 10L11 8V6M8 12L5 10V8"/><circle cx="11" cy="5.2" r="1"/><rect x="4" y="6.6" width="2" height="2"/>',
+    'sdcard': '<path d="M4 1.5H10.5L13 4V14.5H4Z"/><path d="M6.5 4V6.5M8.5 4V6.5M10.5 4V6.5"/>',
+    'phone': '<rect x="4.5" y="1.5" width="7" height="13" rx="1.6"/><path d="M7 12.5H9"/>',
+    'ssd': '<rect x="1.5" y="4" width="13" height="8" rx="1.8"/><path d="M4 7H7M4 9.2H6"/><circle cx="12" cy="9" r="0.8" fill="currentColor" stroke="none"/>',
+    'stick': '<rect x="5" y="1.5" width="6" height="4"/><rect x="4" y="5.5" width="8" height="9" rx="1.6"/><path d="M7 3V3.6M9 3V3.6"/>',
+    'shield': '<path d="M8 1.8L13 3.6V8C13 11 10.8 13.2 8 14.4C5.2 13.2 3 11 3 8V3.6Z"/><path d="M5.8 8L7.4 9.6L10.4 6.4"/>',
+    'star': '<path d="M8 1.8L9.8"M8 1.8L9.8 5.7L14 6.1L10.8 8.9L11.8 13.1L8 10.9L4.2 13.1L5.2 8.9L2 6.1L6.2 5.7Z" fill="currentColor" stroke="none"/>',
 }
 
 
@@ -1254,6 +1263,374 @@ def scan_problems():
          '\n'.join(b))
 
 
+
+# =====================================================================
+# Disks: an offline "shadow" of every disk you own
+# =====================================================================
+DISK = 'Seagate FireCuda HDD (0003) :: Se04.Media01'
+DISK2 = 'Seagate FireCuda HDD (0003) :: Se04.Storage01'
+DISK3 = 'WD Elements 4TB (7K2M) :: Archive-2015'
+
+
+def bar(x, y, w, frac, h=8, color=None):
+    return R(x, y, w, h, h / 2, fill=C['track2']) + (R(x, y, max(h, w * frac), h, h / 2, fill=color or C['accent']) if frac > 0 else '')
+
+
+def disk_prefix(x, y, ic='drive'):
+    return R(x, y, 40, 40, 20, fill=C['accent_tint']) + icon(ic, x + 10, y + 10, 20, C['accent_fg'], 1.6)
+
+
+def list_card(X0, CW, y, rows):
+    """rows: (title, [lines], [(text, kind)], icon, used fraction) in a boxed list. Returns (svg parts, y after)."""
+    RH = 114
+    d = [card(X0, y, CW, len(rows) * RH)]
+    colour = {'success': C['success'], 'warning': C['warning'], 'error': C['destructive'], 'dim': C['dim'],
+              'accent': C['accent_fg']}
+    for i, (t, lines, badges, ic, used) in enumerate(rows):
+        ry = y + i * RH
+        if i:
+            d.append(sep(X0, X0 + CW, ry))
+        d.append(disk_prefix(X0 + 16, ry + 37, ic))
+        # Storage level bar (GtkLevelBar), as on the real list rows.
+        d.append(bar(X0 + 70, ry + 50 + len(lines) * 18 - 4, 240, used, 6, None))
+        d.append(T(X0 + 322, ry + 50 + len(lines) * 18 + 2, f'{used * 100:.0f}% used', 11.5, 400, C['dim']))
+        d.append(T(X0 + 70, ry + 29, t, 15, 700))
+        for n, line in enumerate(lines):
+            d.append(T(X0 + 70, ry + 50 + n * 18, line, 12.2, 400, C['dim']))
+        d.append(icon('chev_right', X0 + CW - 30, ry + 50, 14, C['dim'], 2))
+        x = X0 + CW - 44
+        for text, kind in reversed(badges):
+            d.append(T(x, ry + 33, text, 12.5, 700, colour[kind], anchor='end'))
+            x -= tw(text, 12.5, 700) + 14
+    return d, y + len(rows) * RH
+
+
+def disks_body(banner=True):
+    b = [R(0, 0, W, H, fill=C['window'])]
+    b.append(header(0, W, 'Disks', left=[('icon', 'back')], right=[('suggested', 'Add Disk…')], close=True))
+    X0, CW = 280, 640
+    b.append(G('search', R(X0, 70, CW, 40, 9, fill=C['entry']), icon('search', X0 + 14, 82, 16, C['dim'], 1.7),
+               T(X0 + 42, 96, 'Search all disks by name', 15, 400, C['dim'])))
+    y = 126
+    tiles = [('5', 'Disks'), ('1,231,640', 'Files'), ('1.8 TB', 'Recorded'), ('2', 'Plugged in')]
+    tl = []
+    tw_ = (CW - 36) / 4
+    for i, (v, c) in enumerate(tiles):
+        tx = X0 + i * (tw_ + 12)
+        tl.append(card(tx, y, tw_, 66))
+        tl.append(T(tx + tw_ / 2, y + 31, v, 21, 800, anchor='middle'))
+        tl.append(T(tx + tw_ / 2, y + 52, c, 12, 400, C['dim'], anchor='middle'))
+    tl.append(T(X0, y + 88, '1 not fully synced · 3 without a health check · 3 never verified', 12, 400, C['dim']))
+    b.append(G('summary', *tl))
+    y += 112
+    if banner:
+        # Up to two syncs run at once; the rest wait, with the reason.
+        def sync_row(y, title, sub, btn, running):
+            if running:
+                lead = (f'<circle cx="{X0 + 36}" cy="{y + 32}" r="11" fill="none" stroke="{C["accent_tint"]}" stroke-width="3"/>'
+                        f'<circle cx="{X0 + 36}" cy="{y + 32}" r="11" fill="none" stroke="{C["accent"]}" stroke-width="3" stroke-linecap="round" stroke-dasharray="22 70" transform="rotate(-90 {X0 + 36} {y + 32})"/>')
+            else:
+                lead = icon('history', X0 + 25, y + 21, 22, C['dim'], 1.6)
+            bw = tw(btn, 14, 600) + 28
+            return (card(X0, y, CW, 64), lead, T(X0 + 66, y + 28, title, 14.5, 700),
+                    T(X0 + 66, y + 48, sub, 12.5, 400, C['dim']),
+                    pill(X0 + CW - bw - 16, y + 15, bw, 34, btn, 'neutral', None, 14, 7))
+        b.append(G('sync-queue',
+                   *sync_row(y, 'Syncing “' + DISK2 + '”', '42% · 118 MB/s · 8m 12s left', 'Show', True),
+                   *sync_row(y + 76, 'Waiting for “' + DISK + '”', 'It is on the same drive as “' + DISK2 + '”', 'Cancel', False)))
+        y += 156
+    rows = [(DISK, ['483,063 files · 440.2 GB of 914.3 GB · 414.2 GB encrypted · 406.0 GB free',
+                    'Photos 11.5 GB (3%) · Videos 13.2 GB (3%) · Documents 767 MB (0%)',
+                    'Synced 13 Dec 2026 · full fingerprints · never verified · External HDD · FireCuda'],
+             [('Plugged in', 'accent'), ('Healthy', 'success')], 'drive', .48),
+            (DISK2, ['298,703 files · 792.1 GB of 914.3 GB · 120.4 GB free',
+                     'Photos 769.0 GB (97%) · Archives 4.3 GB (1%) · Other 7.6 GB (1%)',
+                     'Synced 14 Dec 2026 · fast fingerprints · never verified · External HDD'],
+             [('Partial', 'warning'), ('Health unknown', 'dim')], 'drive', .87),
+            (DISK3, ['214,771 files · 2.4 TB of 3.6 TB · 1.2 TB free',
+                     'Videos 1.9 TB (79%) · Photos 402 GB (17%) · Documents 31 GB (1%)',
+                     'Synced 3 Dec 2026 · full fingerprints · verified 3 Dec 2026 · External HDD'],
+             [('Warning', 'warning')], 'drive', .67),
+            ('Pixel 8 SD', ['34,738 files · 54.1 GB of 59.4 GB · 5.3 GB free',
+                            'Photos 40.2 GB (74%) · Videos 12.3 GB (23%) · Other 1.6 GB (3%)',
+                            'Synced 14 Dec 2026 · full fingerprints · never verified · SD card'],
+             [('Plugged in', 'accent')], 'sdcard', .91)]
+    parts, y = list_card(X0, CW, y, rows)
+    b.append(G('disk-list', *parts))
+    return b
+
+
+def disks():
+    save('12-disks.svg', 'Winnow — Disks',
+         'Screen 12: Disks. Totals across all disks and what still needs doing; each disk shows size against the drive, what is on it, how current and how trustworthy its shadow is, and whether it is plugged in. Each disk has a kind icon (HDD, SSD, SD card, phone, USB stick, folder) and a usage bar from its last sync. Running syncs (up to two at once) and queued ones show above the list, with the reason a sync waits (here, the same physical drive). Partial means the last sync did not finish.',
+         '\n'.join(disks_body()))
+
+
+def add_disk():
+    b = disks_body(banner=False)
+    b.append(R(0, 0, W, H, fill='#000000', opacity=.32))
+    DX, DY, DW, DH = 290, 40, 620, 820
+    X0, CW = DX + 24, DW - 48
+    d = dialog_frame(DX, DY, DW, DH, 'Add a Disk')
+    y = DY + 76
+    groups = [
+        ('SD Cards', [('sdcard', 'Pixel 8 SD', '59.4 GB · exfat · /dev/mmcblk0p1 · mounted', .91,
+                       '54.1 GB used of 59.4 GB', None, 'Resync')]),
+        ('External Drives', [('drive', 'Se04.Media01', '930.0 GB · ext4 · /dev/sda1 · not mounted', .48,
+                              '440.2 GB used of 914.3 GB', 'In catalog as “' + DISK + '”', 'Mount & Resync'),
+                             ('drive', 'Se04.Storage01', '930.0 GB · ext4 · /dev/sda2 · not mounted', .87,
+                              '792.1 GB used of 914.3 GB', None, 'Mount & Add')]),
+        ('Internal Drives', [('ssd', 'Archive', '1.8 TB · ntfs · WD Blue SSD · /dev/sdc1', .34,
+                              '612 GB used of 1.8 TB', None, 'Add')]),
+    ]
+    for gname, items in groups:
+        d.append(T(X0, y, gname, 15, 700))
+        hs = [108 if it[5] else 90 for it in items]
+        d.append(card(X0, y + 12, CW, sum(hs)))
+        ry = y + 12
+        for i, (ic, t, sub, frac, used, known, btn) in enumerate(items):
+            if i:
+                d.append(sep(X0, X0 + CW, ry))
+            d.append(disk_prefix(X0 + 16, ry + 18, ic))
+            d.append(T(X0 + 70, ry + 33, t, 15, 700))
+            d.append(T(X0 + 70, ry + 54, sub, 12.2, 400, C['dim']))
+            d.append(bar(X0 + 70, ry + 66, 200, frac, 6, None))
+            d.append(T(X0 + 282, ry + 72, used, 11.5, 400, C['dim']))
+            if known:
+                d.append(T(X0 + 70, ry + 92, known, 12, 400, C['dim']))
+            bw = tw(btn, 13.5, 600) + 28
+            d.append(pill(X0 + CW - 16 - bw, ry + 22, bw, 32, btn, 'neutral', None, 13.5, 7))
+            ry += hs[i]
+        y += 12 + sum(hs) + 34
+    d.append(icon('info', X0, DY + DH - 112, 14, C['dim'], 1.6))
+    d.append(T(X0 + 22, DY + DH - 100, 'New drives appear here by themselves when you plug them in. The kind is detected.', 12.5, 400, C['dim']))
+    d.append(pill(DX + DW / 2 - 120, DY + DH - 64, 240, 38, 'Choose a Folder Instead…', 'flat', None, 14, 8))
+    b.append(G('add-disk-dialog', *d))
+    save('13-add-disk.svg', 'Winnow — Add a Disk',
+         'Screen 13: Add a Disk. Drives are detected and grouped by kind (Phones, SD Cards, USB Flash Drives, External, Internal), each with its type and a usage bar from the live filesystem. Unmounted ones are mounted when picked. A disk already in the catalog is resynced, not added twice.',
+         '\n'.join(b))
+
+
+def types_card(X0, CW, y, rows, total):
+    d = [card(X0, y, CW, len(rows) * 56)]
+    mx = max(r[2] for r in rows)
+    for i, (name, sub, size) in enumerate(rows):
+        ry = y + i * 56
+        if i:
+            d.append(sep(X0, X0 + CW, ry))
+        d.append(T(X0 + 18, ry + 25, name, 15, 600))
+        d.append(T(X0 + 18, ry + 44, sub + f' · {100 * size / total:.0f}%', 12.5, 400, C['dim']))
+        d.append(bar(X0 + CW - 170, ry + 24, 150, size / mx, 8))
+    return d
+
+
+def disk_scanning():
+    b = [R(0, 0, W, H, fill=C['window'])]
+    b.append(header(0, W, 'Scanning', left=[('icon', 'back')], close=True))
+    X0, CW = 280, 640
+    b.append(G('heading', T(X0, 96, 'Scanning “Seagate FireCuda HDD (0003)…”', 24, 800),
+               T(X0, 122, 'Each file is read once to fingerprint its contents.', 14, 400, C['dim'])))
+    b.append(G('progress', bar(X0, 146, CW, 0.42, 10)))
+    tiles = [('118 MB/s', 'Speed'), ('8m 12s', 'Time left'), ('52,310 / 128,430', 'Files read'), ('6m 40s', 'Elapsed')]
+    t = []
+    for i, (v, c) in enumerate(tiles):
+        tx = X0 + i * (CW / 4)
+        t.append(T(tx, 196, v, 20 if i != 2 else 17, 800))
+        t.append(T(tx, 216, c, 12, 400, C['dim']))
+    b.append(G('live-numbers', *t))
+    b.append(G('current-file', T(X0, 252, 'Photos/2019/Goa/IMG_20191114_181202.jpg', 12.5, 400, C['dim'], family=MONO)))
+    b.append(G('controls', pill(X0, 270, 96, 36, 'Pause', 'neutral', 'pause', 14, 8),
+               pill(X0 + 108, 270, 80, 36, 'Stop', 'flat', None, 14, 8)))
+    y = 346
+    b.append(T(X0, y, 'What Is on This Disk', 15, 700))
+    rows = [('Photos', '61,204 files · 412.4 GB', 412), ('Videos', '4,118 files · 288.7 GB', 289),
+            ('Documents', '38,202 files · 9.6 GB', 10), ('Other', '24,906 files · 14.1 GB', 14)]
+    b.append(G('types', *types_card(X0, CW, y + 12, rows, 724)))
+    y = y + 12 + 4 * 56 + 34
+    b.append(T(X0, y, 'Problems (2)', 15, 700))
+    b.append(T(X0 + CW, y, 'Files that could not be read are left out and listed here.', 12.5, 400, C['dim'], anchor='end'))
+    pr = G('problems', card(X0, y + 12, CW, 112),
+           icon('warning', X0 + 16, y + 30, 18, C['warning'], 1.6),
+           T(X0 + 48, y + 38, 'Photos/2019/Goa/IMG_20191114_1812.CR2', 13.5, 600),
+           T(X0 + 48, y + 56, 'Input/output error (os error 5)', 12.5, 400, C['dim']),
+           sep(X0, X0 + CW, y + 68),
+           icon('warning', X0 + 16, y + 86, 18, C['warning'], 1.6),
+           T(X0 + 48, y + 94, 'Backup/.cache/index.db', 13.5, 600),
+           T(X0 + 48, y + 112, 'Permission denied (os error 13)', 12.5, 400, C['dim']))
+    b.append(pr)
+    save('14-disk-scanning.svg', 'Winnow — Scanning a Disk',
+         'Screen 14: Live disk scan. Phase, progress by bytes, speed, time left, the file being read, what is on the disk growing by type, and problems as they happen. Pause and Stop keep what was saved.',
+         '\n'.join(b))
+
+
+def disk_synced():
+    b = [R(0, 0, W, H, fill=C['window'])]
+    b.append(header(0, W, 'Syncing', left=[('icon', 'back')], close=True))
+    X0, CW = 280, 640
+    b.append(G('heading', T(X0, 100, '“Seagate FireCuda HDD (0003)…” is up to date', 24, 800),
+               T(X0, 128, '12 new · 3 changed · 5 removed', 14.5, 400, C['dim'])))
+    facts = [('Files in the shadow', '128,437 files · 931.0 GB'),
+             ('Read', '15 files in 4s at 38.2 MB/s on average'),
+             ('Space', '412.6 GB free of 931.5 GB')]
+    f = [card(X0, 152, CW, 3 * 60)]
+    for i, (t_, v) in enumerate(facts):
+        ry = 152 + i * 60
+        if i:
+            f.append(sep(X0, X0 + CW, ry))
+        f.append(T(X0 + 18, ry + 26, t_, 15, 400))
+        f.append(T(X0 + 18, ry + 46, v, 12.5, 400, C['dim']))
+    b.append(G('facts', *f))
+    y = 152 + 180 + 28
+    ch = [('New', 'Photos/2026/Goa/IMG_20261204_093011.jpg'), ('New', 'Photos/2026/Goa/IMG_20261204_093044.jpg'),
+          ('Changed', 'Documents/taxes-2026.xlsx'), ('Changed', 'Documents/notes.txt'),
+          ('Removed', 'Downloads/installer.iso'), ('Removed', 'Downloads/old-backup.zip')]
+    c = [card(X0, y, CW, 56 + len(ch) * 44),
+         T(X0 + 18, y + 26, 'What Changed', 15, 700), T(X0 + 18, y + 44, 'Showing the first 20', 12.5, 400, C['dim']),
+         icon('chev_up', X0 + CW - 34, y + 21, 14, C['dim'], 2)]
+    for i, (k, p_) in enumerate(ch):
+        ry = y + 56 + i * 44
+        c.append(sep(X0, X0 + CW, ry))
+        col = {'New': C['success'], 'Changed': C['accent_fg'], 'Removed': C['destructive']}[k]
+        c.append(T(X0 + 18, ry + 27, k, 12.5, 700, col))
+        c.append(T(X0 + 90, ry + 27, p_, 14, 400))
+    b.append(G('what-changed', *c))
+    b.append(G('done', pill(X0 + CW / 2 - 70, y + 56 + len(ch) * 44 + 28, 140, 40, 'Done', 'suggested')))
+    save('15-disk-synced.svg', 'Winnow — Sync Result',
+         'Screen 15: Result of a resync. Only new and changed files were read; deleted files left the shadow. A stopped or interrupted sync shows here too, with what was saved.',
+         '\n'.join(b))
+
+
+def tabs_header(active):
+    """Header bar with a view switcher as its title."""
+    names = ['Browse', 'Overview', 'Manage', 'Drive']
+    icons = ['folder', 'list', 'chip', 'drive']
+    out = [R(0, 0, W, 47, fill=C['header']), L(0, 47.5, W, 47.5, C['line']),
+           icon('back', 15, 15, 16, C['fg']), close_btn(W - 25, 23)]
+    widths = [tw(n, 14, 600) + 54 for n in names]
+    x = (W - sum(widths) - 6 * 3) / 2
+    out.append(R(x - 4, 7, sum(widths) + 6 * 3 + 8, 33, 9, fill=C['btn']))
+    for i, (n, w_) in enumerate(zip(names, widths)):
+        if i == active:
+            out.append(R(x, 9, w_, 29, 7, fill=C['card']))
+        out.append(icon(icons[i], x + 12, 15.5, 16, C['fg'], 1.6))
+        out.append(T(x + 36, 28.5, n, 14, 700 if i == active else 600))
+        x += w_ + 6
+    return G('headerbar', *out)
+
+
+def disk_browse():
+    b = [R(0, 0, W, H, fill=C['window'])]
+    b.append(tabs_header(0))
+    X0, CW = 280, 640
+    b.append(T(X0, 76, 'Not connected. You can still browse and search what is on it.', 13, 400, C['dim']))
+    b.append(G('breadcrumbs', T(X0, 112, 'Se04.Media01', 14, 600, C['accent_fg']), T(X0 + 104, 112, '›', 14, 400, C['dim']),
+               T(X0 + 122, 112, 'Photos', 14, 600, C['accent_fg']), T(X0 + 176, 112, '›', 14, 400, C['dim']),
+               T(X0 + 194, 112, 'Goa 2019', 14, 800),
+               icon('folder', X0 + CW - 20, 98, 16, C['dim'], 1.6)))
+    b.append(G('search', R(X0, 128, CW, 40, 9, fill=C['entry']), icon('search', X0 + 14, 140, 16, C['dim'], 1.7),
+               T(X0 + 42, 154, 'Search this disk by name', 15, 400, C['dim'])))
+    rows = [('folder', 'Day 1 - Beach', '212 files · 1.4 GB'), ('folder', 'Day 2 - Old town', '387 files · 2.6 GB'),
+            ('folder', 'Videos', '41 files · 18.2 GB'),
+            ('lock', 'Private', 'Couldn’t be read (permission denied)'),
+            ('left', '.cache', 'Left out · 2.1 GB'),
+            ('file', 'IMG_20191114_181202.jpg', '4.1 MB · 14 Nov 2019'), ('file', 'IMG_20191114_181244.jpg', '3.9 MB · 14 Nov 2019'),
+            ('file', 'IMG_20191114_181310.jpg', '4.3 MB · 14 Nov 2019'), ('file', 'trip-notes.txt', '2 KB · 20 Nov 2019')]
+    chips = ['Large Files', 'Large Folders', 'Disk Images', 'Videos', 'Photos', 'Archives', 'Documents', 'Duplicates', 'Encrypted Folders', 'Empty Folders']
+    cx, cy = X0, 178
+    ch = []
+    for c_ in chips:
+        w_ = tw(c_, 12.5, 600) + 24
+        if cx + w_ > X0 + CW:
+            cx, cy = X0, cy + 34
+        ch.append(pill(cx, cy, w_, 28, c_, 'neutral', None, 12.5))
+        cx += w_ + 6
+    b.append(G('suggested-searches', *ch))
+    y = cy + 46
+    parts = [card(X0, y, CW, len(rows) * 60)]
+    for i, (k, n, sub) in enumerate(rows):
+        ry = y + i * 60
+        if i:
+            parts.append(sep(X0, X0 + CW, ry))
+        ic_, col_ = {'folder': ('folder', C['accent_fg']), 'lock': ('lock', C['warning']),
+                     'left': ('folder', C['dim'])}.get(k, ('doc', C['dim']))
+        parts.append(icon(ic_, X0 + 18, ry + 20, 20, col_, 1.6))
+        parts.append(T(X0 + 54, ry + 28, n, 15, 600, C['dim'] if k == 'left' else None))
+        parts.append(T(X0 + 54, ry + 47, sub, 12.5, 400, C['warning'] if k == 'lock' else C['dim']))
+        if k == 'lock':
+            parts.append(pill(X0 + CW - 196, ry + 14, 178, 32, 'Read as Administrator', 'neutral', 'shield', 12.5, 7))
+        elif k == 'folder':
+            parts.append(icon('chev_right', X0 + CW - 32, ry + 22, 14, C['dim'], 2))
+    b.append(G('listing', *parts))
+    b.append(T(X0, y + len(rows) * 60 + 30, 'Showing 4 of 4 files in this folder.', 12.5, 400, C['dim']))
+    save('17-disk-browse.svg', 'Winnow — Browse a Disk',
+         'Screen 17: Browse and search a disk from the catalog, with the disk unplugged. Breadcrumbs, folders with totals, files in pages. Search here lists matches; picking one jumps to its folder.',
+         '\n'.join(b))
+
+
+def disk_overview():
+    b = [R(0, 0, W, H, fill=C['window'])]
+    b.append(tabs_header(1))
+    X0, CW = 280, 640
+    y = 92
+    b.append(T(X0, y, 'What Is on This Disk', 15, 700))
+    rows = [('Other', '471,102 files · 414.2 GB', 414), ('Videos', '194 files · 13.2 GB', 13),
+            ('Photos', '7,948 files · 11.5 GB', 12), ('Documents', '3,587 files · 767.3 MB', 1)]
+    b.append(G('contents', *types_card(X0, CW, y + 12, rows, 440)))
+    y = y + 12 + 4 * 56 + 30
+    b.append(T(X0, y, 'Shadow', 15, 700))
+    b.append(T(X0, y + 22, 'The last sync did not finish, so the shadow is partial. Sync again to continue.', 12.5, 400, C['warning']))
+    sh = [('Last synced', '13 Dec 2026'), ('Last change', '465,991 new · 0 changed · 0 removed'),
+          ('Space', '406.0 GB free of 914.3 GB')]
+    s_ = [card(X0, y + 36, CW, len(sh) * 52)]
+    for i, (t_, v) in enumerate(sh):
+        ry = y + 36 + i * 52
+        if i:
+            s_.append(sep(X0, X0 + CW, ry))
+        s_.append(T(X0 + 18, ry + 23, t_, 12.5, 400, C['dim']))
+        s_.append(T(X0 + 18, ry + 41, v, 14.5, 400))
+    b.append(G('shadow', *s_))
+    save('18-disk-overview.svg', 'Winnow — Disk: Overview',
+         'Screen 18: One disk, Overview tab. What is on it by type and the state of its shadow.', '\n'.join(b))
+
+
+def disk_detail():
+    b = [R(0, 0, W, H, fill=C['window'])]
+    b.append(tabs_header(2))
+    X0, CW = 280, 640
+    b.append(T(X0, 82, 'Connected at /run/media/senthil/Se04.Media01', 13.5, 400, C['dim']))
+    y = 118
+    b.append(T(X0, y, 'Actions', 15, 700))
+    acts = [('Type', 'What kind of disk this is. Detected when added; change it if wrong.', 'External HDD'),
+            ('Fingerprinting', 'Quick is faster for big files but only suggests copies.', 'Every byte'),
+            ('Left-Out Folders', 'Caches, .git, node_modules and the like are not recorded.', 'Edit…'),
+            ('Resync Shadow', 'Reads only new and changed files and drops deleted ones. A stopped sync continues.', 'Resync'),
+            ('Resync With Administrator Access', 'Reads folders your account can’t open. Read-only; asks for your password.', 'Resync'),
+            ('Check Health', 'Reads the drive’s SMART data. Asks for your password.', 'Check'),
+            ('Verify Files', 'Re-reads every file and compares with the catalog. Slow on large disks.', 'Verify')]
+    a = [card(X0, y + 12, CW, 7 * 64)]
+    for i, (t_, sub, btn) in enumerate(acts):
+        ry = y + 12 + i * 64
+        if i:
+            a.append(sep(X0, X0 + CW, ry))
+        a.append(T(X0 + 18, ry + 27, t_, 15, 600))
+        a.append(T(X0 + 18, ry + 47, sub, 12.2, 400, C['dim']))
+        bw = tw(btn, 13.5, 600) + 28
+        a.append(pill(X0 + CW - 16 - bw, ry + 16, bw, 32, btn, 'neutral', None, 13.5, 7))
+    b.append(G('actions', *a))
+    y = y + 12 + 448 + 24
+    b.append(T(X0, y, 'Health', 15, 700))
+    b.append(G('health', card(X0, y + 12, CW, 64), T(X0 + 18, y + 38, 'No health check yet', 12.5, 400, C['dim']),
+               T(X0 + 18, y + 58, 'Run Check Health while the disk is plugged in.', 14.5, 400)))
+    y += 12 + 64 + 30
+    b.append(T(X0, y, 'Verification', 15, 700))
+    b.append(G('verification', card(X0, y + 12, CW, 64), T(X0 + 18, y + 38, 'Never verified', 12.5, 400, C['dim']),
+               T(X0 + 18, y + 58, 'Verify re-reads the files to catch corruption that SMART cannot see.', 14.5, 400)))
+    save('16-disk-detail.svg', 'Winnow — Disk: Manage',
+         'Screen 16: One disk, Manage tab. Type, fingerprinting mode, left-out folders, Resync (also with administrator access), Check Health, Verify, with health and verification results. The other tabs are Browse (17), Overview (18) and Drive.',
+         '\n'.join(b))
+
+
 if __name__ == '__main__':
     welcome(); setup(); scanning(); results(); similar(); compare(); confirm(); smart_select_images(); smart_select_files(); background_scan(); preferences(); scan_problems()
+    disks(); add_disk(); disk_scanning(); disk_synced(); disk_detail(); disk_browse(); disk_overview()
     print('\n'.join(sorted(os.listdir(OUT))))
