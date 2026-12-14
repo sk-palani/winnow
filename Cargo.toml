@@ -36,6 +36,8 @@ async-channel = "2"
 tempfile = "3"
 gtk = { version = "0.10", package = "gtk4", features = ["v4_14"] }
 adw = { version = "0.8", package = "libadwaita", features = ["v1_7"] }
+libsecret = "0.8"
+libc = "0.2"
 image = { version = "0.25", default-features = true }
 image_hasher = "2"
 kamadak-exif = "0.6"

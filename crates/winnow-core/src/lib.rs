@@ -3,13 +3,18 @@
 //! M1: identical-files walk + hash funnel.
 //! M2: selection safety, verify, journal, hard-link actions.
 //! M5: similar-images dHash + BK-tree clustering.
+//! Catalog: offline inventory of disks (paths + BLAKE3) for cross-disk copy tracking.
 
 pub mod actions;
 pub mod bktree;
 pub mod cache;
+pub mod catalog;
+pub mod catalog_scan;
 pub mod config;
+pub mod detect;
 pub mod events;
 pub mod exact;
+pub mod health;
 pub mod image_hash;
 pub mod journal;
 pub mod model;
@@ -17,6 +22,7 @@ pub mod scan;
 pub mod selection;
 pub mod sessions;
 pub mod similar;
+pub mod vault;
 pub mod verify;
 pub mod walk;
 
@@ -26,8 +32,20 @@ pub use actions::{
 };
 pub use bktree::{hamming, percent_alike, BkTree, SimilarityTier};
 pub use cache::{CacheError, HashCache};
+pub use catalog::{
+    detect_identity, find_mount, suggest_label, Catalog, CatalogError, CatalogScanOptions,
+    CatalogScanStats, DirEntry, DirPage, DiskDuplicates, DiskId, DiskIdentity, DiskSummary,
+    DriveTech, DuplicateReport, MediaKind, SearchHit, Suggestion, VerifyReport,
+    DEFAULT_CATALOG_EXCLUDES,
+};
+pub use catalog_scan::{
+    CatalogEvent, CatalogScanHandle, CatalogStage, Change, ChangeKind, FileCategory, IssueKind,
+    RunState, ScanIssue, ScanPlan, ScanProgress, ScanReport, TypeStat, WalkProgress,
+};
 pub use config::{ExcludeError, ExcludeSet, FolderRole, ScanConfig, ScanRoot};
+pub use detect::{list_filesystems, mount_device, DetectedFs};
 pub use events::{ScanEvent, ScanWarning, Stage};
+pub use health::{detect_drive_device, HealthError, HealthReport, Verdict};
 pub use image_hash::{
     dimensions_compatible, distance as image_distance, hash_image, hash_images_parallel,
     is_image_path, within_radius, HashedImage, ImageHashError,

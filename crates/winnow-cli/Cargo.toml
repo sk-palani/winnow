@@ -11,7 +11,15 @@ rust-version.workspace = true
 name = "winnow"
 path = "src/main.rs"
 
+[features]
+# PLUGGABLE: the administrator-access scan helper (`winnow elevated-scan`).
+# Personal-use convenience; build without it for a store submission:
+#   cargo build --workspace --no-default-features
+default = ["elevated"]
+elevated = ["dep:libc"]
+
 [dependencies]
+libc = { workspace = true, optional = true }
 winnow-core.workspace = true
 anyhow.workspace = true
 clap.workspace = true
