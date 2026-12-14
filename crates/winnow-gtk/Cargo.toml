@@ -11,6 +11,13 @@ rust-version.workspace = true
 name = "winnow-gtk"
 path = "src/main.rs"
 
+[features]
+# PLUGGABLE: "Read with administrator access" for folders the user cannot open.
+# It runs `winnow elevated-scan` through pkexec. Not available in a sandbox, so
+# build without it for a store submission: cargo build --workspace --no-default-features
+default = ["elevated"]
+elevated = []
+
 [dependencies]
 winnow-core.workspace = true
 anyhow.workspace = true
@@ -21,6 +28,7 @@ serde_json.workspace = true
 jwalk.workspace = true
 gtk.workspace = true
 adw.workspace = true
+libsecret.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

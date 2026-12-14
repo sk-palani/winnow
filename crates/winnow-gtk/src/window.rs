@@ -756,6 +756,12 @@ impl WinnowWindow {
         self.imp().toast_overlay.add_toast(adw::Toast::new(title));
     }
 
+    fn open_disks(&self) {
+        let win = self.clone();
+        let toast: crate::catalog_ui::Toast = std::rc::Rc::new(move |msg| win.toast(msg));
+        crate::catalog_ui::push_disks_page(&self.imp().nav, self.upcast_ref(), toast);
+    }
+
     fn toast_undo(&self, title: &str) {
         let toast = adw::Toast::new(title);
         toast.set_button_label(Some("Undo"));
@@ -767,7 +773,15 @@ impl WinnowWindow {
     fn build_welcome_page(&self) -> adw::NavigationPage {
         let imp = self.imp();
         let toolbar = adw::ToolbarView::new();
-        toolbar.add_top_bar(&adw::HeaderBar::new());
+        let header = adw::HeaderBar::new();
+        let disks_btn = gtk::Button::with_label("Disks");
+        disks_btn.set_tooltip_text(Some(
+            "Catalog your disks, check their health and find where copies live",
+        ));
+        let win = self.clone();
+        disks_btn.connect_clicked(move |_| win.open_disks());
+        header.pack_start(&disks_btn);
+        toolbar.add_top_bar(&header);
 
         let clamp = adw::Clamp::new();
         clamp.set_maximum_size(640);

@@ -1,7 +1,11 @@
 mod application;
+mod catalog_ui;
 mod compare_diff;
 mod compare_view;
+#[cfg(feature = "elevated")]
+mod elevated;
 mod group_item;
+mod keyring;
 mod paths;
 mod preview;
 mod session;
