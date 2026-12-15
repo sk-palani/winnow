@@ -73,7 +73,7 @@ impl Session {
         Self {
             roots: Vec::new(),
             excludes: Vec::new(),
-            min_size: 1024,
+            min_size: winnow_core::preferences::DEFAULT_MIN_SIZE,
             include_hidden: false,
             cross_filesystems: false,
             mode: ScanMode::Identical,

@@ -42,6 +42,7 @@ mod imp {
         fn activate(&self) {
             register_source_icons();
             let app = self.obj();
+            app.set_accels_for_action("win.preferences", &["<Control>comma"]);
             let window = app
                 .active_window()
                 .unwrap_or_else(|| WinnowWindow::new(app.upcast_ref()).upcast());

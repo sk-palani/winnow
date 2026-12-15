@@ -18,10 +18,12 @@ pub mod health;
 pub mod image_hash;
 pub mod journal;
 pub mod model;
+pub mod preferences;
 pub mod scan;
 pub mod selection;
 pub mod sessions;
 pub mod similar;
+pub mod transfer;
 pub mod vault;
 pub mod verify;
 pub mod walk;
@@ -45,13 +47,16 @@ pub use catalog_scan::{
 pub use config::{ExcludeError, ExcludeSet, FolderRole, ScanConfig, ScanRoot};
 pub use detect::{list_filesystems, mount_device, plan_mount, DetectedFs, MountPlan};
 pub use events::{ScanEvent, ScanWarning, Stage};
-pub use health::{detect_drive_device, HealthError, HealthReport, Verdict};
+pub use health::{detect_drive_device, remembered_type, HealthError, HealthReport, Verdict};
 pub use image_hash::{
     dimensions_compatible, distance as image_distance, hash_image, hash_images_parallel,
     is_image_path, within_radius, HashedImage, ImageHashError,
 };
 pub use journal::{ActionKind, JournalAction, JournalBatch, JournalError, JournalStore, ScanMode};
 pub use model::{DuplicateGroup, FileEntry, GroupId, GroupKind, GroupMember, RootId, ScanSummary};
+pub use preferences::{
+    FingerprintDefault, Preferences, PreferencesError, PreferencesStore, PREFERENCES_VERSION,
+};
 pub use scan::{ScanError, ScanHandle, Scanner};
 pub use selection::{
     clear_selection, name_penalty, same_disk_for_selection, select_all_but_survivor,
@@ -62,6 +67,10 @@ pub use similar::{
     default_radius, group_similar, select_all_but_kept, set_similar_kept, set_similar_kept_at,
     set_similar_selected, set_similar_selected_at, SimilarGroup, SimilarMember,
     SimilarSelectionError,
+};
+pub use transfer::{
+    ExportLevel, ExportRequest, ExportSummary, ImportChoice, ImportPreview, ImportReport,
+    TransferError,
 };
 pub use verify::{contents_still_match, entry_unchanged};
 

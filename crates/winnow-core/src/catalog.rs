@@ -818,6 +818,20 @@ impl Catalog {
         Ok(self.health_history(disk, 1)?.into_iter().next())
     }
 
+    /// The smartctl `-d` type the newest reading used, so the next check can start
+    /// with what worked (USB bridges only answer to the right one).
+    pub fn last_health_type(&self, disk: DiskId) -> Option<String> {
+        let raw: String = self
+            .conn
+            .query_row(
+                "SELECT raw FROM health WHERE disk_id = ?1 ORDER BY taken DESC, id DESC LIMIT 1",
+                [disk.0],
+                |r| r.get(0),
+            )
+            .ok()?;
+        crate::health::remembered_type(&raw)
+    }
+
     /// Snapshots for a disk, newest first.
     pub fn health_history(
         &self,
