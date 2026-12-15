@@ -90,6 +90,10 @@ Extent scale: **Generated** = written mostly by AI · **Assisted** = human-writt
 | 2026-12-08 | M5 experiment | `compare_diff.rs`, `window.rs` | Diff stroke is translucent amber; Outline differences is a centered pill toggle | Generated | ☐ |
 | 2026-12-08 | M5 experiment | `window.rs` | Outline differences pill sits on the zoom-control row | Generated | ☐ |
 | 2026-12-08 | M2 | `sessions.rs`, `session.rs`, `window.rs`, `lib.rs`, SPEC, ARCHITECTURE | Restore the last folders, roles, excludes and scan options on startup; Welcome shows Continue when a previous setup exists | Generated | ☐ |
+| 2026-12-08 | Docs | `README.md`, `docs/DEVELOPMENT.md`, `docs/SPEC.md`, `docs/screens/*`, `docs/screens/png/*` | README status matches the built app; welcome mockup shows Continue; regenerated light/dark SVG and PNG screens | Generated | ☐ |
+| 2026-12-08 | M2 | `scan_progress.rs`, `window.rs`, `main.rs`, `events.rs` | Progress page matches screen 3: ring, named stages, live stats, header Pause/Cancel, Left Out details | Generated | ☐ |
+| 2026-12-08 | Docs | `README.md` | Compared-to-other-apps section: Czkawka/Krokiet, dupeGuru, rmlint, CLI tools; Winnow differentiator (GNOME + safety/keep decisions) | Generated | ☐ |
+| 2026-12-08 | Docs | `README.md` | Algorithm comparison vs Czkawka: identical-file funnel and similar-image hashing; notes Winnow is comparable for those two jobs | Generated | ☐ |
 
 ## Summary for the Flathub PR (fill in before submitting)
 > Approximate share of AI-generated code: __%. Affected areas: __. Everything was reviewed and tested by the maintainer. The manifest and this submission were written by hand.

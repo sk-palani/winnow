@@ -415,20 +415,22 @@ def welcome_body():
     ill.append(R(648, 287, 24, 4.5, 2.25, fill='#ffffff') + R(648, 300.5, 24, 4.5, 2.25, fill='#ffffff'))
     b.append(G('status-illustration', *ill))
     b.append(G('status-text',
-               T(600, 372, 'Find Duplicate Files', 28, 800, anchor='middle'),
-               T(600, 408, 'Add the folders you want to check. Identical files and similar photos', 15, 400, C['dim'], anchor='middle'),
-               T(600, 430, 'are grouped so you can choose. Removed files go to the Trash, and you can put them back.', 15, 400, C['dim'], anchor='middle')))
-    b.append(G('add-folders-button', pill(495, 448, 210, 46, 'Add Folders…', 'suggested', 'folder', 15)))
-    b.append(T(600, 518, 'or drop folders anywhere in this window', 13, 400, C['faint'], anchor='middle'))
+               T(600, 360, 'Find Duplicate Files', 28, 800, anchor='middle'),
+               T(600, 396, 'Add the folders you want to check. Identical files and similar photos', 15, 400, C['dim'], anchor='middle'),
+               T(600, 418, 'are grouped so you can choose. Removed files go to the Trash, and you can put them back.', 15, 400, C['dim'], anchor='middle')))
+    # Returning visit: last folders and settings are restored (Continue).
+    b.append(G('continue-button', pill(495, 438, 210, 46, 'Continue', 'suggested', None, 15)))
+    b.append(T(600, 502, 'Pictures, Downloads · Similar · Very similar', 13, 400, C['dim'], anchor='middle'))
+    b.append(G('add-folders-button', pill(495, 518, 210, 40, 'Add Folders…', 'neutral', 'folder', 14.5)))
     X0, CW = 300, 600
     # saved sessions — reusable setups (folders, excludes, options)
-    ss = [T(X0, 552, 'Saved Sessions', 15, 700),
-          T(X0, 572, 'Open a setup you reuse — folders, roles and exclude patterns.', 13, 400, C['dim']),
-          card(X0, 586, CW, 120)]
+    ss = [T(X0, 580, 'Saved Sessions', 15, 700),
+          T(X0, 600, 'Open a setup you reuse — folders, roles and exclude patterns.', 13, 400, C['dim']),
+          card(X0, 614, CW, 120)]
     srows = [('Downloads tidy-up', '2 folders · 4 excludes · Identical'),
              ('Photo drives', '3 folders · Keep on Pictures · Similar')]
     for i, (t, s) in enumerate(srows):
-        ry = 586 + i * 60
+        ry = 614 + i * 60
         if i:
             ss.append(sep(X0, X0 + CW, ry))
         ss.append(icon('folder', X0 + 18, ry + 22, 16, C['dim'], 1.7))
@@ -438,19 +440,21 @@ def welcome_body():
         ss.append(icon('trash', X0 + CW - 36, ry + 22, 16, C['dim'], 1.6))
     b.append(G('saved-sessions', *ss))
     # recent scans — journal / restore
-    rs = [T(X0, 726, 'Recent Scans', 15, 700),
-          T(X0, 746, 'Restore puts files back from the Trash.', 13, 400, C['dim']),
-          card(X0, 760, CW, 68)]
-    rs.append(icon('history', X0 + 18, 782, 16, C['dim'], 1.7))
-    rs.append(T(X0 + 48, 784, 'Pictures, Downloads', 15))
-    rs.append(T(X0 + 48, 804, 'Identical · 2.1 GB in the Trash', 13, 400, C['dim']))
-    rs.append(pill(X0 + CW - 128, 774, 84, 32, 'Restore', 'neutral', None, 13, 8))
+    rs = [T(X0, 754, 'Recent Scans', 15, 700),
+          T(X0, 774, 'Restore puts files back from the Trash.', 13, 400, C['dim']),
+          card(X0, 788, CW, 68)]
+    rs.append(icon('history', X0 + 18, 810, 16, C['dim'], 1.7))
+    rs.append(T(X0 + 48, 812, 'Pictures, Downloads', 15))
+    rs.append(T(X0 + 48, 832, 'Identical · 2.1 GB in the Trash', 13, 400, C['dim']))
+    rs.append(pill(X0 + CW - 128, 802, 84, 32, 'Restore', 'neutral', None, 13, 8))
     b.append(G('recent-scans', *rs))
     return b
 
 
 def welcome():
-    save('1-welcome.svg', 'Winnow — Welcome', 'Screen 1: Welcome / empty state', '\n'.join(welcome_body()))
+    save('1-welcome.svg', 'Winnow — Welcome',
+         'Screen 1: Welcome. Continue restores the last folders and scan settings; Add Folders starts or extends a setup.',
+         '\n'.join(welcome_body()))
 
 
 # =====================================================================

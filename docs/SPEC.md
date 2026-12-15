@@ -123,7 +123,7 @@ Designs in `docs/screens/` (and `dark/`). Mockups may use a fixed accent; the ap
 
 | File | Screen | Notes |
 |---|---|---|
-| `1-welcome.svg` | Welcome | Trash + put back copy. Add Folders…, drop folders. Saved Sessions: Open / Delete. Recent Scans: Restore |
+| `1-welcome.svg` | Welcome | Trash + put back copy. Continue restores the last setup; Add Folders… extends it. Saved Sessions: Open / Delete. Recent Scans: Restore |
 | `2-scan-setup.svg` | New scan | Folder roles, excludes (files + folders), Save Session…, Identical / Similar. Similarity scale only for Similar. Advanced Options = this scan, from Preferences |
 | `3-scanning.svg` | Progress | Results / Pause / Cancel. Review results so far. Unreadable → warning → screen 11 |
 | `4-results.svg` | Identical results | Needs-review count + badges. One search field. Kept reason badge. Hard links disabled across disks. Move to folder says originals leave. Matching-folders filter/section when folder groups exist |
