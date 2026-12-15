@@ -49,9 +49,24 @@ pub(crate) fn find_identical(
         by_size.into_values().filter(|g| g.len() > 1).collect();
 
     let _ = events.send_blocking(ScanEvent::stage(Stage::CheckingContents));
-    let total = candidates.iter().map(|g| g.len() as u64).sum::<u64>();
     let done = Arc::new(AtomicU64::new(0));
+    // Each pass (start of file, end of file, whole file) counts the files still in
+    // play, from zero, so the bar shows how far the current pass is. One counter
+    // across all passes reached "all done" after the first.
+    let pass_ctx = |candidates: &[Vec<FileEntry>]| {
+        done.store(0, Ordering::Relaxed);
+        let total = candidates.iter().map(|g| g.len() as u64).sum::<u64>();
+        let _ = events.send_blocking(ScanEvent::Progress {
+            done: 0,
+            total,
+            bytes_done: 0,
+            eta_secs: None,
+        });
+        total
+    };
 
+    // Head hash
+    let total = pass_ctx(&candidates);
     let ctx = RefineCtx {
         cancel,
         pause,
@@ -60,8 +75,6 @@ pub(crate) fn find_identical(
         total,
         cache: cache.as_ref(),
     };
-
-    // Head hash
     candidates = refine_groups(candidates, &ctx, HashKind::Head);
     if cancel.load(Ordering::Relaxed) {
         if let Some(cache) = &cache {
@@ -71,6 +84,10 @@ pub(crate) fn find_identical(
     }
 
     // Tail hash
+    let ctx = RefineCtx {
+        total: pass_ctx(&candidates),
+        ..ctx
+    };
     candidates = refine_groups(candidates, &ctx, HashKind::Tail);
     if cancel.load(Ordering::Relaxed) {
         if let Some(cache) = &cache {
@@ -79,7 +96,11 @@ pub(crate) fn find_identical(
         return ExactOutcome { groups: Vec::new() };
     }
 
-    // Full hash / pair compare
+    // Full hash
+    let ctx = RefineCtx {
+        total: pass_ctx(&candidates),
+        ..ctx
+    };
     candidates = refine_full(candidates, &ctx);
     if let Some(cache) = &cache {
         cache.finish_scan();
@@ -189,27 +210,10 @@ fn refine_full(groups: Vec<Vec<FileEntry>>, ctx: &RefineCtx<'_>) -> Vec<Vec<File
         }
         wait_if_paused(ctx.pause, ctx.cancel);
 
-        if group.len() == 2 {
-            // Pairs shortcut: stream-compare, skip full hashing when they differ.
-            let mut iter = group.into_iter();
-            let a = iter.next().expect("len == 2");
-            let b = iter.next().expect("len == 2");
-            match files_equal(&a.path, &b.path, a.size) {
-                Ok(true) => next.push(vec![a, b]),
-                Ok(false) => {}
-                Err(err) => {
-                    let _ = ctx
-                        .events
-                        .send_blocking(ScanEvent::Warning(ScanWarning::Unreadable {
-                            path: a.path.clone(),
-                            message: err,
-                        }));
-                }
-            }
-            ctx.done.fetch_add(2, Ordering::Relaxed);
-            continue;
-        }
-
+        // DECISION: two-file groups are fingerprinted like any other, not compared
+        // byte by byte. Reading two files costs the same either way, but only a
+        // fingerprint is kept in the hash cache, so a second scan of the same
+        // folders skips the reading entirely.
         if group.len() < 2 {
             continue;
         }
@@ -220,7 +224,7 @@ fn refine_full(groups: Vec<Vec<FileEntry>>, ctx: &RefineCtx<'_>) -> Vec<Vec<File
                 if ctx.cancel.load(Ordering::Relaxed) {
                     return (None, file);
                 }
-                let digest = hash_full_cached(&file, ctx.cache);
+                let digest = hash_full_cached(&file, ctx.cache, ctx.events, ctx.cancel);
                 let finished = ctx.done.fetch_add(1, Ordering::Relaxed) + 1;
                 if finished % 16 == 0 {
                     let _ = ctx.events.send_blocking(ScanEvent::CurrentFile {
@@ -236,6 +240,12 @@ fn refine_full(groups: Vec<Vec<FileEntry>>, ctx: &RefineCtx<'_>) -> Vec<Vec<File
                 (digest, file)
             })
             .collect();
+
+        // Save what was just read: a big group can take minutes, and a stopped or
+        // closed scan should not lose the fingerprints it already paid for.
+        if let Some(cache) = ctx.cache {
+            let _ = cache.flush();
+        }
 
         let mut map: HashMap<[u8; 32], Vec<FileEntry>> = HashMap::new();
         for (digest, file) in hashed {
@@ -284,14 +294,34 @@ fn hash_tail_cached(file: &FileEntry, cache: Option<&Arc<HashCache>>) -> Option<
     Some(digest)
 }
 
-fn hash_full_cached(file: &FileEntry, cache: Option<&Arc<HashCache>>) -> Option<[u8; 32]> {
+/// Files at least this big report progress while they are read.
+const REPORT_FROM: u64 = 256 << 20;
+/// How many bytes pass between two reports of a big file.
+const REPORT_EVERY: u64 = 64 << 20;
+
+fn hash_full_cached(
+    file: &FileEntry,
+    cache: Option<&Arc<HashCache>>,
+    events: &async_channel::Sender<ScanEvent>,
+    cancel: &AtomicBool,
+) -> Option<[u8; 32]> {
     if let Some(cache) = cache {
         if let Some(hit) = cache.lookup_full(file) {
             let _ = cache.touch(file);
             return Some(hit);
         }
     }
-    let digest = hash_full(&file.path)?;
+    let mut next_report = REPORT_EVERY;
+    let digest = hash_full(&file.path, cancel, |read| {
+        if file.size >= REPORT_FROM && read >= next_report {
+            next_report = read + REPORT_EVERY;
+            let _ = events.send_blocking(ScanEvent::Reading {
+                path: file.path.clone(),
+                done: read,
+                total: file.size,
+            });
+        }
+    })?;
     if let Some(cache) = cache {
         cache.store_full(file, digest);
     }
@@ -316,39 +346,27 @@ fn hash_tail(path: &Path, size: u64) -> Option<[u8; 16]> {
     Some(xxh3_128(&buf[..n]).to_le_bytes())
 }
 
-fn hash_full(path: &Path) -> Option<[u8; 32]> {
+/// Hash a whole file. `progress` gets the bytes read so far after every block;
+/// a cancelled scan stops reading (and gives no digest) instead of finishing a
+/// multi-gigabyte file nobody wants any more.
+fn hash_full(path: &Path, cancel: &AtomicBool, mut progress: impl FnMut(u64)) -> Option<[u8; 32]> {
     let mut file = File::open(path).ok()?;
     let mut hasher = Blake3::new();
     let mut buf = vec![0u8; FULL_BUF];
+    let mut read = 0u64;
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         let n = file.read(&mut buf).ok()?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
+        read += n as u64;
+        progress(read);
     }
     Some(*hasher.finalize().as_bytes())
-}
-
-fn files_equal(a: &Path, b: &Path, size: u64) -> Result<bool, String> {
-    let mut fa = File::open(a).map_err(|e| e.to_string())?;
-    let mut fb = File::open(b).map_err(|e| e.to_string())?;
-    let mut ba = vec![0u8; FULL_BUF];
-    let mut bb = vec![0u8; FULL_BUF];
-    let mut remaining = size;
-    while remaining > 0 {
-        let want = FULL_BUF.min(remaining as usize);
-        let na = fa.read(&mut ba[..want]).map_err(|e| e.to_string())?;
-        let nb = fb.read(&mut bb[..want]).map_err(|e| e.to_string())?;
-        if na != nb || ba[..na] != bb[..nb] {
-            return Ok(false);
-        }
-        if na == 0 {
-            break;
-        }
-        remaining -= na as u64;
-    }
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -418,6 +436,9 @@ mod tests {
         let out = find_identical(files, &cancel, &pause, &tx, Some(Arc::clone(&cache)));
         while rx.try_recv().is_ok() {}
         assert_eq!(out.groups.len(), 1);
+        // A pair is fingerprinted, and the fingerprint is kept for next time.
+        assert!(cache.lookup_full(&entry(&a)).is_some());
+        assert!(cache.lookup_full(&entry(&b)).is_some());
 
         // Second pass should hit the cache for unchanged files.
         let files = vec![entry(&a), entry(&b)];

@@ -597,6 +597,11 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), CatalogError> {
         // Set for a folder that holds an encrypted volume (see `VAULT_MARKERS`).
         conn.execute_batch("ALTER TABLE dirs ADD COLUMN encrypted TEXT;")?;
     }
+    // The Disks page asks for each disk's encrypted folders when it opens; without
+    // this it reads every folder row of every disk, which is slow on a big catalog.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS dirs_encrypted ON dirs(disk_id) WHERE encrypted IS NOT NULL;",
+    )?;
     let has_left_out = conn
         .prepare("SELECT 1 FROM pragma_table_info('dirs') WHERE name = 'left_out'")?
         .exists([])?;

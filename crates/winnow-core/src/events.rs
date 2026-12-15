@@ -61,6 +61,13 @@ pub enum ScanEvent {
     CurrentFile {
         path: PathBuf,
     },
+    /// A large file is being read in full: how far along it is. Sent every so
+    /// often so a multi-gigabyte file does not look like a stall.
+    Reading {
+        path: PathBuf,
+        done: u64,
+        total: u64,
+    },
     GroupsFound(Vec<DuplicateGroup>),
     Warning(ScanWarning),
     Finished(ScanSummary),

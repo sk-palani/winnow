@@ -24,15 +24,6 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-pub fn shorten_path(path: &Path, max: usize) -> String {
-    let s = path.display().to_string();
-    if s.len() <= max {
-        return s;
-    }
-    let keep = max.saturating_sub(1);
-    format!("…{}", &s[s.len().saturating_sub(keep)..])
-}
-
 /// GIcon for a path using the content-type / file info icon theme.
 pub fn icon_for_path(path: &Path) -> gio::Icon {
     let file = gio::File::for_path(path);

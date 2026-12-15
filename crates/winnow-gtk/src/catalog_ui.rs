@@ -10,7 +10,8 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -23,6 +24,7 @@ use winnow_core::{
 use crate::util::format_bytes;
 
 mod browse;
+mod filters;
 mod picker;
 mod queue;
 mod scan_view;
@@ -38,6 +40,7 @@ struct Disks {
     nav: adw::NavigationView,
     parent: gtk::Window,
     toast: Toast,
+    find_duplicates: FindDuplicates,
     /// A health check or verify is running (one at a time; syncs are separate).
     busy: Cell<bool>,
     /// Syncs running or waiting their turn (see `queue`).
@@ -51,6 +54,13 @@ struct Disks {
     /// and sizes only.
     mode: Cell<u32>,
     search_gen: Cell<u64>,
+    list_gen: Cell<u64>,
+    /// Set to stop the search that is running when a newer one starts.
+    search_cancel: RefCell<Arc<AtomicBool>>,
+    filters: Rc<filters::Filters>,
+    filter_box: RefCell<Option<gtk::ListBox>>,
+    /// Labels of the disks plugged in right now; `None` until the check has run.
+    plugged_now: RefCell<Option<std::collections::HashSet<String>>>,
     disks: RefCell<Vec<DiskSummary>>,
     /// Disks taken off the list; their records are kept and can be restored.
     removed: RefCell<Vec<DiskSummary>>,
@@ -100,11 +110,20 @@ enum Msg<T> {
     Done(Result<T, String>),
 }
 
-pub fn push_disks_page(nav: &adw::NavigationView, parent: &gtk::Window, toast: Toast) {
+/// Opens the duplicate finder's setup page with these folders filled in.
+pub type FindDuplicates = Rc<dyn Fn(Vec<PathBuf>)>;
+
+pub fn push_disks_page(
+    nav: &adw::NavigationView,
+    parent: &gtk::Window,
+    toast: Toast,
+    find_duplicates: FindDuplicates,
+) {
     let ctx = Rc::new(Disks {
         nav: nav.clone(),
         parent: parent.clone(),
         toast,
+        find_duplicates,
         busy: Cell::new(false),
         scans: RefCell::new(Vec::new()),
         next_job: Cell::new(1),
@@ -112,6 +131,11 @@ pub fn push_disks_page(nav: &adw::NavigationView, parent: &gtk::Window, toast: T
         similar: Cell::new(false),
         mode: Cell::new(0),
         search_gen: Cell::new(0),
+        list_gen: Cell::new(0),
+        search_cancel: RefCell::new(Arc::new(AtomicBool::new(false))),
+        filters: filters::Filters::new(),
+        filter_box: RefCell::new(None),
+        plugged_now: RefCell::new(None),
         disks: RefCell::new(Vec::new()),
         removed: RefCell::new(Vec::new()),
         removed_list: gtk::ListBox::new(),
@@ -145,8 +169,19 @@ pub fn push_disks_page(nav: &adw::NavigationView, parent: &gtk::Window, toast: T
     ctx.search
         .update_property(&[gtk::accessible::Property::Label("Search all disks")]);
     let c = ctx.clone();
-    ctx.search
-        .connect_search_changed(move |entry| run_search(&c, entry.text().to_string()));
+    ctx.search.connect_search_changed(move |_| run_search(&c));
+    // Sliders fire many times a second: wait for a short pause before searching.
+    let (c, pending) = (ctx.clone(), Rc::new(Cell::new(0u64)));
+    ctx.filters.connect_changed(move || {
+        let ticket = pending.get() + 1;
+        pending.set(ticket);
+        let (c, pending) = (c.clone(), pending.clone());
+        glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+            if pending.get() == ticket {
+                run_search(&c);
+            }
+        });
+    });
 
     ctx.status.add_css_class("dim-label");
     ctx.status.set_halign(gtk::Align::Start);
@@ -206,6 +241,13 @@ pub fn push_disks_page(nav: &adw::NavigationView, parent: &gtk::Window, toast: T
     col.set_margin_start(24);
     col.set_margin_end(24);
     col.append(&ctx.search);
+    let filter_box = gtk::ListBox::new();
+    filter_box.add_css_class("boxed-list");
+    filter_box.set_selection_mode(gtk::SelectionMode::None);
+    filter_box.append(&ctx.filters.root);
+    filter_box.set_visible(false);
+    ctx.filter_box.replace(Some(filter_box.clone()));
+    col.append(&filter_box);
     col.append(&ctx.status);
     col.append(&ctx.bar);
     ctx.scan_list.add_css_class("boxed-list");
@@ -284,8 +326,25 @@ fn read_disks() -> Result<DiskRows, String> {
     Ok((out, removed))
 }
 
+/// Read the catalog off the main thread (a large one is slow to read from a cold
+/// disk cache) and fill the list when it arrives.
 fn refresh_list(ctx: &Rc<Disks>) {
-    let (rows, removed) = match read_disks() {
+    let generation = ctx.list_gen.get() + 1;
+    ctx.list_gen.set(generation);
+    let ctx = ctx.clone();
+    glib::spawn_future_local(async move {
+        let result = gio::spawn_blocking(read_disks)
+            .await
+            .unwrap_or_else(|_| Err("the catalog reader stopped".into()));
+        // A newer refresh supersedes this answer.
+        if ctx.list_gen.get() == generation {
+            apply_disks(&ctx, result);
+        }
+    });
+}
+
+fn apply_disks(ctx: &Rc<Disks>, result: Result<DiskRows, String>) {
+    let (rows, removed) = match result {
         Ok(d) => d,
         Err(e) => {
             (ctx.toast)(&format!("Could not read the catalog: {e}"));
@@ -317,6 +376,15 @@ fn refresh_list(ctx: &Rc<Disks>) {
     }
     fill_summary(ctx, &disks, None);
     *ctx.disks.borrow_mut() = disks.clone();
+    ctx.filters.set_disks(
+        &disks
+            .iter()
+            .map(|d| (d.id, d.label.clone()))
+            .collect::<Vec<_>>(),
+    );
+    if let Some(b) = ctx.filter_box.borrow().as_ref() {
+        b.set_visible(!disks.is_empty());
+    }
 
     // Which disks are plugged in needs `lsblk`: ask off the main thread. It also
     // tells external drives from internal ones for entries recorded before that
@@ -385,6 +453,16 @@ fn refresh_list(ctx: &Rc<Disks>) {
                     set_kind_icon(&m.kind, &identity);
                 }
             }
+            let now: std::collections::HashSet<String> = markers
+                .iter()
+                .zip(&found)
+                .filter(|(_, f)| f.is_some())
+                .filter_map(|(m, _)| disks.iter().find(|d| d.id == m.id))
+                .map(|d| d.label.clone())
+                .collect();
+            *ctx.plugged_now.borrow_mut() = Some(now);
+            // Search results shown before the check finished get their badge now.
+            run_search(&ctx);
             fill_summary(&ctx, &disks, Some(found.iter().flatten().count()));
         });
     }
@@ -1009,19 +1087,58 @@ fn refresh_all(ctx: &Rc<Disks>) {
 
 // ── search ──────────────────────────────────────────────────────────────────
 
-fn run_search(ctx: &Rc<Disks>, query: String) {
+fn run_search(ctx: &Rc<Disks>) {
     let generation = ctx.search_gen.get() + 1;
     ctx.search_gen.set(generation);
-    let query = query.trim().to_string();
-    if query.is_empty() {
+    let query = ctx.search.text().trim().to_string();
+    let chosen = ctx.filters.chosen();
+    // Which disks may be searched: the one picked, narrowed by plugged in / shelved.
+    let disks = {
+        let all = ctx.disks.borrow();
+        let now = ctx.plugged_now.borrow();
+        let wanted = |d: &DiskSummary| match (chosen.connection, now.as_ref()) {
+            (filters::Connection::All, _) | (_, None) => true,
+            (filters::Connection::PluggedIn, Some(n)) => n.contains(&d.label),
+            (filters::Connection::Shelved, Some(n)) => !n.contains(&d.label),
+        };
+        let restricted = chosen.disk.is_some()
+            || (chosen.connection != filters::Connection::All && now.is_some());
+        restricted.then(|| {
+            all.iter()
+                .filter(|d| chosen.disk.is_none_or(|id| id == d.id) && wanted(d))
+                .map(|d| d.id)
+                .collect::<Vec<_>>()
+        })
+    };
+    let filter = winnow_core::SearchFilter {
+        query,
+        min_size: chosen.min_size,
+        max_size: chosen.max_size,
+        extensions: chosen.extensions,
+        disks,
+    };
+    if filter.is_empty() {
         ctx.results_box.set_visible(false);
         ctx.overview.set_visible(true);
         return;
     }
+    // A big catalog takes seconds to search: stop the older search, and say so.
+    let cancel = Arc::new(AtomicBool::new(false));
+    ctx.search_cancel
+        .replace(cancel.clone())
+        .store(true, Ordering::Relaxed);
+    while let Some(child) = ctx.results.first_child() {
+        ctx.results.remove(&child);
+    }
+    ctx.results.set_visible(false);
+    ctx.no_results.set_text("Searching…");
+    ctx.no_results.set_visible(true);
+    ctx.overview.set_visible(false);
+    ctx.results_box.set_visible(true);
     let (tx, rx) = async_channel::bounded::<Result<Vec<SearchHit>, String>>(1);
     gio::spawn_blocking(move || {
         let result = Catalog::open_default()
-            .and_then(|c| c.search(&query, 200))
+            .and_then(|c| c.search_cancellable(&filter, 200, &cancel))
             .map_err(|e| e.to_string());
         let _ = tx.send_blocking(result);
     });
@@ -1049,6 +1166,7 @@ fn show_results(ctx: &Rc<Disks>, hits: &[SearchHit]) {
     ctx.overview.set_visible(false);
     ctx.results_box.set_visible(true);
     ctx.results.set_visible(!hits.is_empty());
+    ctx.no_results.set_text("No files match.");
     ctx.no_results.set_visible(hits.is_empty());
 }
 
@@ -1072,7 +1190,7 @@ fn hit_row(ctx: &Rc<Disks>, hit: &SearchHit) -> adw::ActionRow {
         dir,
         format_bytes(hit.size)
     ));
-    row.set_subtitle_lines(2);
+    row.set_subtitle_lines(0);
 
     row.add_prefix(&gtk::Image::from_icon_name(browse::file_icon(&hit.path)));
     row.set_activatable(true);
@@ -1085,8 +1203,145 @@ fn hit_row(ctx: &Rc<Disks>, hit: &SearchHit) -> adw::ActionRow {
     let (c, hash) = (ctx.clone(), hit.blake3.clone());
     copies.connect_clicked(move |_| c.search.set_text(&hash));
     row.add_suffix(&copies);
+    attach_hit_menu(ctx, &row, hit);
+    // Plugged in now, or on the shelf: the main thing to know about a copy.
+    let badge = gtk::Label::new(None);
+    badge.set_valign(gtk::Align::Center);
+    match ctx.plugged_now.borrow().as_ref() {
+        Some(now) if now.contains(&hit.disk) => {
+            badge.set_text("Plugged in");
+            badge.add_css_class("accent");
+        }
+        Some(_) => {
+            badge.set_text("Shelved");
+            badge.add_css_class("dim-label");
+        }
+        None => badge.set_visible(false),
+    }
+    badge.add_css_class("caption-heading");
+    row.add_suffix(&badge);
     row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
     row
+}
+
+/// Right-click menu for a search result.
+fn attach_hit_menu(ctx: &Rc<Disks>, row: &adw::ActionRow, hit: &SearchHit) {
+    let uuid = ctx
+        .disks
+        .borrow()
+        .iter()
+        .find(|d| d.label == hit.disk)
+        .and_then(|d| d.identity.fs_uuid.clone());
+    let plugged = ctx
+        .plugged_now
+        .borrow()
+        .as_ref()
+        .is_some_and(|n| n.contains(&hit.disk));
+    let menu = gio::Menu::new();
+    menu.append(Some("Show in Its Folder"), Some("hit.show"));
+    menu.append(Some("Show All Copies"), Some("hit.copies"));
+    menu.append(Some("Open Containing Folder in Files"), Some("hit.files"));
+    menu.append(Some("Find Duplicates in These Folders…"), Some("hit.dups"));
+    menu.append(Some("Copy Path"), Some("hit.copy"));
+    let actions = gio::SimpleActionGroup::new();
+    let add = |name: &str, enabled: bool, f: Box<dyn Fn()>| {
+        let a = gio::SimpleAction::new(name, None);
+        a.set_enabled(enabled);
+        a.connect_activate(move |_, _| f());
+        actions.add_action(&a);
+    };
+    let (c, label, path) = (ctx.clone(), hit.disk.clone(), hit.path.clone());
+    add(
+        "show",
+        true,
+        Box::new(move || open_disk_at(&c, &label, &path)),
+    );
+    let (c, hash) = (ctx.clone(), hit.blake3.clone());
+    add("copies", true, Box::new(move || c.search.set_text(&hash)));
+    // Only a disk that is plugged in has a folder to open.
+    let (toast, path) = (ctx.toast.clone(), hit.path.clone());
+    add(
+        "files",
+        plugged && uuid.is_some(),
+        Box::new(move || browse::reveal_in_files(uuid.clone(), path.clone(), toast.clone())),
+    );
+    let (c, hash) = (ctx.clone(), hit.blake3.clone());
+    add(
+        "dups",
+        true,
+        Box::new(move || find_duplicates_of(&c, &hash)),
+    );
+    let (r, path) = (row.clone(), hit.path.clone());
+    add(
+        "copy",
+        true,
+        Box::new(move || r.clipboard().set_text(&path)),
+    );
+    row.insert_action_group("hit", Some(&actions));
+
+    let popover = gtk::PopoverMenu::from_model(Some(&menu));
+    popover.set_has_arrow(false);
+    popover.set_halign(gtk::Align::Start);
+    popover.set_parent(row);
+    let pop = popover.clone();
+    row.connect_destroy(move |_| pop.unparent());
+    let click = gtk::GestureClick::new();
+    click.set_button(3);
+    click.connect_pressed(move |g, _, x, y| {
+        g.set_state(gtk::EventSequenceState::Claimed);
+        popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        popover.popup();
+    });
+    row.add_controller(click);
+}
+
+/// Open the duplicate finder on the folders that hold copies of one file, as
+/// they are on the disks that are plugged in right now.
+fn find_duplicates_of(ctx: &Rc<Disks>, hash: &str) {
+    let hash = hash.to_string();
+    let uuids: Vec<(String, Option<String>)> = ctx
+        .disks
+        .borrow()
+        .iter()
+        .map(|d| (d.label.clone(), d.identity.fs_uuid.clone()))
+        .collect();
+    let ctx = ctx.clone();
+    glib::spawn_future_local(async move {
+        let folders = gio::spawn_blocking(move || -> Result<Vec<PathBuf>, String> {
+            let cat = Catalog::open_default().map_err(|e| e.to_string())?;
+            let hits = cat.search(&hash, 500).map_err(|e| e.to_string())?;
+            let mut out: Vec<PathBuf> = Vec::new();
+            let mut mounts: std::collections::HashMap<String, Option<PathBuf>> = Default::default();
+            for hit in hits {
+                let mount = mounts
+                    .entry(hit.disk.clone())
+                    .or_insert_with(|| {
+                        uuids
+                            .iter()
+                            .find(|(l, _)| *l == hit.disk)
+                            .and_then(|(_, u)| u.as_deref())
+                            .and_then(find_mount)
+                    })
+                    .clone();
+                let Some(mount) = mount else { continue };
+                let parent = Path::new(&hit.path).parent().unwrap_or(Path::new(""));
+                let dir = mount.join(parent);
+                if dir.is_dir() && !out.contains(&dir) {
+                    out.push(dir);
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .unwrap_or_else(|_| Err("the search stopped".into()));
+        match folders {
+            Ok(f) if f.is_empty() => (ctx.toast)(
+                "None of the disks holding copies is plugged in, so there are no folders to scan",
+            ),
+            Ok(f) => (ctx.find_duplicates)(f),
+            Err(e) => (ctx.toast)(&format!("Could not find the copies: {e}")),
+        }
+    });
 }
 
 /// Open a disk on its Browse tab at the folder holding `path`.

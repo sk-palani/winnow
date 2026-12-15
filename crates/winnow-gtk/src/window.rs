@@ -19,9 +19,7 @@ use winnow_core::{
 use crate::group_item::GroupItem;
 use crate::session::Session;
 use crate::trash::{self, TrashBatch};
-use crate::util::{
-    format_bytes, icon_for_path, icon_for_path_guess, shorten_path, sort_groups, GroupSort,
-};
+use crate::util::{format_bytes, icon_for_path, icon_for_path_guess, sort_groups, GroupSort};
 
 mod imp {
     /// Handles for one similar-image tile so selection can update without reloading thumbs.
@@ -56,6 +54,8 @@ mod imp {
         pub scan_status: gtk::Label,
         pub scan_file: gtk::Label,
         pub scan_bar: gtk::ProgressBar,
+        /// How far the one big file being read has got (hidden otherwise).
+        pub scan_file_bar: gtk::ProgressBar,
         pub scan_steps: gtk::Label,
         pub pause_btn: gtk::Button,
         pub review_btn: gtk::Button,
@@ -184,6 +184,7 @@ mod imp {
                 scan_status: gtk::Label::new(None),
                 scan_file: gtk::Label::new(None),
                 scan_bar: gtk::ProgressBar::new(),
+                scan_file_bar: gtk::ProgressBar::new(),
                 scan_steps: gtk::Label::new(None),
                 pause_btn: gtk::Button::with_label("Pause"),
                 review_btn: gtk::Button::with_label("Review results so far"),
@@ -759,7 +760,25 @@ impl WinnowWindow {
     fn open_disks(&self) {
         let win = self.clone();
         let toast: crate::catalog_ui::Toast = std::rc::Rc::new(move |msg| win.toast(msg));
-        crate::catalog_ui::push_disks_page(&self.imp().nav, self.upcast_ref(), toast);
+        let win = self.clone();
+        let find: crate::catalog_ui::FindDuplicates =
+            std::rc::Rc::new(move |folders| win.open_setup_with_folders(folders));
+        crate::catalog_ui::push_disks_page(&self.imp().nav, self.upcast_ref(), toast, find);
+    }
+
+    /// Duplicate finder setup (identical files) with exactly these folders to scan.
+    fn open_setup_with_folders(&self, folders: Vec<PathBuf>) {
+        {
+            let mut session = self.imp().session.borrow_mut();
+            session.roots.clear();
+            for f in folders {
+                session.add_root(f, FolderRole::Normal);
+            }
+        }
+        let threshold = self.imp().session.borrow().similar_threshold;
+        self.apply_mode_to_setup_widgets(ScanMode::Identical, threshold);
+        self.open_setup();
+        self.persist_last_session();
     }
 
     fn toast_undo(&self, title: &str) {
@@ -1050,14 +1069,18 @@ impl WinnowWindow {
 
         imp.scan_status.add_css_class("title-2");
         imp.scan_file.add_css_class("dim-label");
-        imp.scan_file
-            .set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        imp.scan_file.set_wrap(true);
+        imp.scan_file.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        imp.scan_file.set_justify(gtk::Justification::Center);
         imp.scan_bar.set_show_text(true);
+        imp.scan_file_bar.set_show_text(true);
+        imp.scan_file_bar.set_visible(false);
         imp.scan_steps.add_css_class("dim-label");
         imp.scan_steps.set_wrap(true);
 
         col.append(&imp.scan_status);
         col.append(&imp.scan_bar);
+        col.append(&imp.scan_file_bar);
         col.append(&imp.scan_file);
         col.append(&imp.scan_steps);
         col.append(&imp.pause_btn);
@@ -2191,6 +2214,7 @@ impl WinnowWindow {
         imp.scan_status.set_text("Finding files…");
         imp.scan_file.set_text("");
         imp.scan_bar.set_fraction(0.0);
+        imp.scan_file_bar.set_visible(false);
         imp.scan_steps.set_text("");
         imp.review_btn.set_sensitive(false);
         imp.results_header_btn.set_sensitive(false);
@@ -2253,7 +2277,7 @@ impl WinnowWindow {
                 imp.scan_bar.set_fraction(frac);
                 imp.scan_bar.set_text(Some(&format!("{done} of {total}")));
                 let display = crate::paths::prefer_host_path(&path);
-                imp.scan_file.set_text(&shorten_path(&display, 72));
+                imp.scan_file.set_text(&display.display().to_string());
             }
             crate::similar_scan::SimilarScanEvent::Finished {
                 groups,
@@ -2309,6 +2333,7 @@ impl WinnowWindow {
         match event {
             ScanEvent::StageChanged { stage, .. } => {
                 imp.session.borrow_mut().stage = Some(stage);
+                imp.scan_file_bar.set_visible(false);
                 imp.scan_status.set_text(stage.title());
                 self.update_scan_steps(stage);
             }
@@ -2323,8 +2348,23 @@ impl WinnowWindow {
             }
             ScanEvent::CurrentFile { path } => {
                 let display = crate::paths::prefer_host_path(&path);
-                imp.scan_file.set_text(&shorten_path(&display, 72));
+                imp.scan_file_bar.set_visible(false);
+                imp.scan_file.set_text(&display.display().to_string());
                 imp.session.borrow_mut().current_file = Some(display);
+            }
+            ScanEvent::Reading { path, done, total } => {
+                // The whole-scan bar above counts files; this one is the big file
+                // being read right now.
+                let display = crate::paths::prefer_host_path(&path);
+                imp.scan_file.set_text(&display.display().to_string());
+                imp.scan_file_bar
+                    .set_fraction((done as f64 / total.max(1) as f64).clamp(0.0, 1.0));
+                imp.scan_file_bar.set_text(Some(&format!(
+                    "{} of {}",
+                    crate::util::format_bytes(done),
+                    crate::util::format_bytes(total)
+                )));
+                imp.scan_file_bar.set_visible(true);
             }
             ScanEvent::GroupsFound(mut batch) => {
                 rewrite_group_paths(&mut batch);
@@ -2618,9 +2658,11 @@ impl WinnowWindow {
                 FolderRole::CleanUp => "Clean up",
             };
             let full_path = display_path.display().to_string();
+            // The whole path, wrapped at its slashes when the row is narrow.
+            row.set_subtitle_lines(0);
             row.set_subtitle(&format!(
                 "{} · {} · {}",
-                shorten_path(&display_path, 64),
+                full_path,
                 format_bytes(member.file.size),
                 role
             ));
@@ -2902,32 +2944,82 @@ impl WinnowWindow {
 
     fn trash_selected(&self) {
         let imp = self.imp();
+        if !imp.trash_btn.is_sensitive() {
+            return;
+        }
         let session = imp.session.borrow();
-        let mut to_trash: Vec<(PathBuf, u64)> = Vec::new();
+        // (kept copy, copy to trash): cloned so the work can run off the main thread.
+        let mut pairs: Vec<(winnow_core::FileEntry, winnow_core::FileEntry)> = Vec::new();
         for group in &session.groups {
             let Some(keep) = survivor(group) else {
                 continue;
             };
             for member in group.files.iter().filter(|m| m.selected) {
-                if winnow_core::contents_still_match(&keep.file, &member.file) {
-                    to_trash.push((member.file.path.clone(), member.file.size));
-                }
+                pairs.push((keep.file.clone(), member.file.clone()));
             }
         }
         drop(session);
-        if to_trash.is_empty() {
+        if pairs.is_empty() {
             self.toast("Nothing safe to trash (files may have changed)");
             return;
         }
 
-        let batch = match trash::trash_paths(&to_trash) {
-            Ok(b) => b,
-            Err(e) => {
-                self.toast(&e.message);
-                return;
+        // Checking that each copy still matches reads both files in full, and the
+        // trash itself can copy across disks: minutes for gigabytes. Do both off the
+        // main thread and say what is going on on the button.
+        enum Step {
+            Checking(usize, usize),
+            Moving(usize),
+            Done(Vec<(PathBuf, u64)>, Result<TrashBatch, String>),
+        }
+        let (tx, rx) = async_channel::unbounded::<Step>();
+        let total = pairs.len();
+        gio::spawn_blocking(move || {
+            let mut to_trash: Vec<(PathBuf, u64)> = Vec::new();
+            for (i, (keep, member)) in pairs.iter().enumerate() {
+                let _ = tx.send_blocking(Step::Checking(i + 1, total));
+                if winnow_core::contents_still_match(keep, member) {
+                    to_trash.push((member.path.clone(), member.size));
+                }
             }
-        };
+            let result = if to_trash.is_empty() {
+                Err("Nothing safe to trash (files may have changed)".to_string())
+            } else {
+                let _ = tx.send_blocking(Step::Moving(to_trash.len()));
+                trash::trash_paths(&to_trash).map_err(|e| e.message)
+            };
+            let _ = tx.send_blocking(Step::Done(to_trash, result));
+        });
+        imp.trash_btn.set_sensitive(false);
+        let win = self.clone();
+        glib::spawn_future_local(async move {
+            let imp = win.imp();
+            while let Ok(step) = rx.recv().await {
+                match step {
+                    Step::Checking(i, n) => {
+                        imp.trash_btn.set_label(&format!("Checking {i} of {n}…"))
+                    }
+                    Step::Moving(n) => imp.trash_btn.set_label(&format!("Moving {n} to Trash…")),
+                    Step::Done(to_trash, result) => {
+                        imp.trash_btn.set_label("Move to Trash");
+                        match result {
+                            Ok(batch) => win.finish_trash(&to_trash, batch),
+                            Err(msg) => {
+                                win.toast(&msg);
+                                win.refresh_results();
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+            imp.trash_btn.set_label("Move to Trash");
+        });
+    }
 
+    /// Update the results, journal and Undo after files were moved to the Trash.
+    fn finish_trash(&self, to_trash: &[(PathBuf, u64)], batch: TrashBatch) {
+        let imp = self.imp();
         let mut session = imp.session.borrow_mut();
         // Match both portal fuse paths and resolved host paths.
         let mut removed = std::collections::HashSet::new();
@@ -4724,7 +4816,8 @@ fn build_compare_identity(
     path.add_css_class("caption");
     path.add_css_class("dim-label");
     path.set_halign(align);
-    path.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    path.set_wrap(true);
+    path.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     path.set_selectable(true);
 
     dims.add_css_class("caption");
@@ -4754,7 +4847,7 @@ fn set_compare_identity(
     let full = host.display().to_string();
     name.set_text(&file_name);
     name.set_tooltip_text(Some(&full));
-    path_label.set_text(&shorten_path(&host, 64));
+    path_label.set_text(&full);
     path_label.set_tooltip_text(Some(&full));
     dims.set_text(&format!("{width} × {height} · {}", format_bytes(size)));
 }
