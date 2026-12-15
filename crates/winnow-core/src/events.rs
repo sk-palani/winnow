@@ -35,6 +35,16 @@ impl Stage {
             Self::GroupingResults => "Grouping results",
         }
     }
+
+    /// Larger progress-page heading (screen 3).
+    pub fn headline(self) -> &'static str {
+        match self {
+            Self::FindingFiles => "Finding files",
+            Self::ComparingSizes => "Comparing sizes",
+            Self::CheckingContents => "Checking file contents",
+            Self::GroupingResults => "Grouping results",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

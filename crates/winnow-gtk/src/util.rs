@@ -24,6 +24,18 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// The end of a path, cut to at most `max` characters (for lists where a full
+/// path will not fit, such as the scan warnings).
+pub fn shorten_path(path: &Path, max: usize) -> String {
+    let s = path.display().to_string();
+    let len = s.chars().count();
+    if len <= max {
+        return s;
+    }
+    let keep = max.saturating_sub(1);
+    format!("…{}", s.chars().skip(len - keep).collect::<String>())
+}
+
 /// GIcon for a path using the content-type / file info icon theme.
 pub fn icon_for_path(path: &Path) -> gio::Icon {
     let file = gio::File::for_path(path);

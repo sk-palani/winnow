@@ -19,7 +19,9 @@ use winnow_core::{
 use crate::group_item::GroupItem;
 use crate::session::Session;
 use crate::trash::{self, TrashBatch};
-use crate::util::{format_bytes, icon_for_path, icon_for_path_guess, sort_groups, GroupSort};
+use crate::util::{
+    format_bytes, icon_for_path, icon_for_path_guess, shorten_path, sort_groups, GroupSort,
+};
 
 mod imp {
     /// Handles for one similar-image tile so selection can update without reloading thumbs.
@@ -52,12 +54,25 @@ mod imp {
         pub hidden_switch: adw::SwitchRow,
         pub cross_fs_switch: adw::SwitchRow,
         pub scan_status: gtk::Label,
+        pub scan_subtitle: gtk::Label,
         pub scan_file: gtk::Label,
-        pub scan_bar: gtk::ProgressBar,
         /// How far the one big file being read has got (hidden otherwise).
         pub scan_file_bar: gtk::ProgressBar,
-        pub scan_steps: gtk::Label,
+        pub scan_ring: gtk::DrawingArea,
+        pub scan_percent: gtk::Label,
+        pub scan_fraction: Cell<f64>,
+        pub scan_steps_list: gtk::ListBox,
+        pub scan_step_icons: RefCell<Vec<gtk::Image>>,
+        pub scan_step_details: RefCell<Vec<gtk::Label>>,
+        pub scan_stat_dupes: gtk::Label,
+        pub scan_stat_groups: gtk::Label,
+        pub scan_stat_reclaim: gtk::Label,
+        pub scan_warning_btn: gtk::Button,
+        pub scan_warnings: RefCell<Vec<(PathBuf, String)>>,
+        pub scan_files_found: Cell<u64>,
+        pub scan_candidates: Cell<u64>,
         pub pause_btn: gtk::Button,
+        pub cancel_btn: gtk::Button,
         pub review_btn: gtk::Button,
         pub results_header_btn: gtk::Button,
         /// Virtualised identical-results sidebar (ListView + ListStore).
@@ -182,11 +197,24 @@ mod imp {
                 hidden_switch: adw::SwitchRow::new(),
                 cross_fs_switch: adw::SwitchRow::new(),
                 scan_status: gtk::Label::new(None),
+                scan_subtitle: gtk::Label::new(None),
                 scan_file: gtk::Label::new(None),
-                scan_bar: gtk::ProgressBar::new(),
                 scan_file_bar: gtk::ProgressBar::new(),
-                scan_steps: gtk::Label::new(None),
+                scan_ring: gtk::DrawingArea::new(),
+                scan_percent: gtk::Label::new(Some("0%")),
+                scan_fraction: Cell::new(0.0),
+                scan_steps_list: gtk::ListBox::new(),
+                scan_step_icons: RefCell::new(Vec::new()),
+                scan_step_details: RefCell::new(Vec::new()),
+                scan_stat_dupes: gtk::Label::new(Some("0")),
+                scan_stat_groups: gtk::Label::new(Some("0")),
+                scan_stat_reclaim: gtk::Label::new(Some("0 B")),
+                scan_warning_btn: gtk::Button::new(),
+                scan_warnings: RefCell::new(Vec::new()),
+                scan_files_found: Cell::new(0),
+                scan_candidates: Cell::new(0),
                 pause_btn: gtk::Button::with_label("Pause"),
+                cancel_btn: gtk::Button::with_label("Cancel"),
                 review_btn: gtk::Button::with_label("Review results so far"),
                 results_header_btn: gtk::Button::with_label("Results"),
                 group_store,
@@ -273,12 +301,33 @@ mod imp {
             self.min_size_spin.set_value(1024.0);
             self.hidden_switch.set_title("Include hidden files");
             self.cross_fs_switch.set_title("Scan across filesystems");
-            self.pause_btn
-                .set_icon_name("media-playback-pause-symbolic");
             self.pause_btn.set_tooltip_text(Some("Pause"));
+            self.pause_btn.add_css_class("flat");
+            self.cancel_btn.add_css_class("flat");
+            self.cancel_btn.set_tooltip_text(Some("Cancel scan"));
             self.review_btn.add_css_class("suggested-action");
+            self.review_btn.add_css_class("pill");
             self.review_btn.set_sensitive(false);
             self.results_header_btn.set_sensitive(false);
+            {
+                let content = adw::ButtonContent::new();
+                content.set_icon_name("go-previous-symbolic");
+                content.set_label("Results");
+                self.results_header_btn.set_child(Some(&content));
+            }
+            self.results_header_btn.add_css_class("flat");
+            self.results_header_btn
+                .set_tooltip_text(Some("Review results without stopping the scan"));
+            self.scan_percent.add_css_class("title-1");
+            self.scan_percent.set_halign(gtk::Align::Center);
+            self.scan_percent.set_valign(gtk::Align::Center);
+            self.scan_subtitle.add_css_class("dim-label");
+            self.scan_subtitle.set_halign(gtk::Align::Center);
+            self.scan_subtitle.set_justify(gtk::Justification::Center);
+            self.scan_warning_btn.add_css_class("flat");
+            self.scan_warning_btn.add_css_class("warning");
+            self.scan_warning_btn.set_halign(gtk::Align::Center);
+            self.scan_warning_btn.set_visible(false);
             self.hardlink_row
                 .set_title("Replace Copies with Hard Links");
             self.hardlink_row.set_activatable(true);
@@ -1052,41 +1101,127 @@ impl WinnowWindow {
         let toolbar = adw::ToolbarView::new();
         let header = adw::HeaderBar::new();
         header.pack_start(&imp.results_header_btn);
-        let cancel = gtk::Button::with_label("Cancel");
+        // Screen 3: Pause and Cancel live in the header, not under the progress body.
+        header.pack_end(&imp.cancel_btn);
+        header.pack_end(&imp.pause_btn);
         let win = self.clone();
-        cancel.connect_clicked(move |_| win.cancel_scan());
-        header.pack_end(&cancel);
+        imp.cancel_btn.connect_clicked(move |_| win.cancel_scan());
         toolbar.add_top_bar(&header);
 
         let clamp = adw::Clamp::new();
         clamp.set_maximum_size(560);
-        let col = gtk::Box::new(gtk::Orientation::Vertical, 16);
-        col.set_margin_top(48);
-        col.set_margin_bottom(48);
+        let col = gtk::Box::new(gtk::Orientation::Vertical, 18);
+        col.set_margin_top(28);
+        col.set_margin_bottom(36);
         col.set_margin_start(24);
         col.set_margin_end(24);
+        col.set_halign(gtk::Align::Fill);
         col.set_valign(gtk::Align::Center);
 
+        // Progress ring with percent in the middle (3-scanning.svg).
+        let ring_box = gtk::Overlay::new();
+        ring_box.set_halign(gtk::Align::Center);
+        ring_box.set_size_request(120, 120);
+        imp.scan_ring.set_content_width(120);
+        imp.scan_ring.set_content_height(120);
+        imp.scan_ring.set_hexpand(false);
+        imp.scan_ring.set_vexpand(false);
+        let win = self.clone();
+        imp.scan_ring.set_draw_func(move |_, cr, w, h| {
+            let accent = adw::StyleManager::default().accent_color_rgba();
+            crate::scan_progress::paint_ring(cr, w, h, win.imp().scan_fraction.get(), Some(accent));
+        });
+        ring_box.set_child(Some(&imp.scan_ring));
+        ring_box.add_overlay(&imp.scan_percent);
+
         imp.scan_status.add_css_class("title-2");
+        imp.scan_status.set_halign(gtk::Align::Center);
+        imp.scan_status.set_wrap(true);
+        imp.scan_status.set_justify(gtk::Justification::Center);
         imp.scan_file.add_css_class("dim-label");
+        imp.scan_file.set_halign(gtk::Align::Center);
+        // The whole path, wrapped when it is long.
         imp.scan_file.set_wrap(true);
         imp.scan_file.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         imp.scan_file.set_justify(gtk::Justification::Center);
-        imp.scan_bar.set_show_text(true);
         imp.scan_file_bar.set_show_text(true);
         imp.scan_file_bar.set_visible(false);
-        imp.scan_steps.add_css_class("dim-label");
-        imp.scan_steps.set_wrap(true);
 
+        // Named stages card.
+        imp.scan_steps_list.add_css_class("boxed-list");
+        imp.scan_steps_list
+            .set_selection_mode(gtk::SelectionMode::None);
+        let titles = [
+            Stage::FindingFiles.title(),
+            Stage::ComparingSizes.title(),
+            Stage::CheckingContents.title(),
+            Stage::GroupingResults.title(),
+        ];
+        let mut icons = Vec::with_capacity(4);
+        let mut details = Vec::with_capacity(4);
+        for title in titles {
+            let (row, icon, detail) = crate::scan_progress::make_step_row(title);
+            imp.scan_steps_list.append(&row);
+            icons.push(icon);
+            details.push(detail);
+        }
+        *imp.scan_step_icons.borrow_mut() = icons;
+        *imp.scan_step_details.borrow_mut() = details;
+
+        // Live stats: duplicates · groups · reclaimable.
+        let stats = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        stats.set_homogeneous(true);
+        for (value, caption) in [
+            (&imp.scan_stat_dupes, "duplicates found"),
+            (&imp.scan_stat_groups, "groups"),
+            (&imp.scan_stat_reclaim, "can be freed"),
+        ] {
+            let card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            card.add_css_class("card");
+            value.set_margin_top(16);
+            value.add_css_class("title-1");
+            value.set_halign(gtk::Align::Center);
+            let cap = gtk::Label::new(Some(caption));
+            cap.add_css_class("dim-label");
+            cap.set_halign(gtk::Align::Center);
+            cap.set_margin_bottom(16);
+            card.append(value);
+            card.append(&cap);
+            stats.append(&card);
+        }
+
+        imp.review_btn.set_halign(gtk::Align::Center);
+
+        let note = gtk::Label::new(Some(
+            "Feel free to switch apps — you’ll get a notification when the scan finishes.",
+        ));
+        note.add_css_class("dim-label");
+        note.set_wrap(true);
+        note.set_justify(gtk::Justification::Center);
+        note.set_halign(gtk::Align::Center);
+        // DECISION: desktop notification lands with M4; the note matches screen 3 now.
+
+        let win = self.clone();
+        imp.scan_warning_btn
+            .connect_clicked(move |_| win.show_scan_warnings());
+
+        col.append(&ring_box);
         col.append(&imp.scan_status);
-        col.append(&imp.scan_bar);
-        col.append(&imp.scan_file_bar);
+        col.append(&imp.scan_subtitle);
         col.append(&imp.scan_file);
-        col.append(&imp.scan_steps);
-        col.append(&imp.pause_btn);
+        col.append(&imp.scan_file_bar);
+        col.append(&imp.scan_steps_list);
+        col.append(&stats);
         col.append(&imp.review_btn);
+        col.append(&note);
+        col.append(&imp.scan_warning_btn);
+
+        let scroll = gtk::ScrolledWindow::new();
+        scroll.set_vexpand(true);
+        scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroll.set_child(Some(&clamp));
         clamp.set_child(Some(&col));
-        toolbar.set_content(Some(&clamp));
+        toolbar.set_content(Some(&scroll));
 
         adw::NavigationPage::builder()
             .child(&toolbar)
@@ -2211,13 +2346,7 @@ impl WinnowWindow {
         drop(session);
         self.persist_last_session();
 
-        imp.scan_status.set_text("Finding files…");
-        imp.scan_file.set_text("");
-        imp.scan_bar.set_fraction(0.0);
-        imp.scan_file_bar.set_visible(false);
-        imp.scan_steps.set_text("");
-        imp.review_btn.set_sensitive(false);
-        imp.results_header_btn.set_sensitive(false);
+        self.reset_scan_progress_ui(ScanMode::Identical);
         imp.pause_btn.set_sensitive(true);
         imp.pause_btn.set_label("Pause");
         imp.nav.push_by_tag("scanning");
@@ -2236,13 +2365,7 @@ impl WinnowWindow {
 
     fn begin_similar_scan(&self, roots: Vec<PathBuf>, threshold: u32) {
         let imp = self.imp();
-        imp.scan_status.set_text("Hashing images…");
-        imp.scan_file.set_text("");
-        imp.scan_bar.set_fraction(0.0);
-        imp.scan_steps
-            .set_text("• Finding images\n• Hashing (dHash)\n○ Grouping");
-        imp.review_btn.set_sensitive(false);
-        imp.results_header_btn.set_sensitive(false);
+        self.reset_scan_progress_ui(ScanMode::Similar);
         // DECISION: similar scan has no pause yet (M5 first slice).
         imp.pause_btn.set_sensitive(false);
         imp.nav.push_by_tag("scanning");
@@ -2274,8 +2397,15 @@ impl WinnowWindow {
                 } else {
                     (done as f64 / total as f64).clamp(0.0, 1.0)
                 };
-                imp.scan_bar.set_fraction(frac);
-                imp.scan_bar.set_text(Some(&format!("{done} of {total}")));
+                // Similar: hashing is the middle third of the ring.
+                self.set_scan_ring((1.0 + frac) / 3.0);
+                imp.scan_status.set_text("Hashing images");
+                imp.scan_subtitle.set_text(&format!(
+                    "Step 2 of 3 · {} of {}",
+                    crate::scan_progress::format_count(done),
+                    crate::scan_progress::format_count(total)
+                ));
+                self.set_similar_step_state(1, done, total);
                 let display = crate::paths::prefer_host_path(&path);
                 imp.scan_file.set_text(&display.display().to_string());
             }
@@ -2310,8 +2440,11 @@ impl WinnowWindow {
                         s.active_journal = Some(batch);
                     }
                 }
+                self.set_scan_ring(1.0);
                 imp.scan_status.set_text("Done");
-                imp.scan_bar.set_fraction(1.0);
+                imp.scan_subtitle.set_text("Step 3 of 3");
+                self.set_similar_step_state(2, n as u64, n as u64);
+                self.refresh_scan_stats();
                 imp.pause_btn.set_sensitive(true);
                 self.toast(&format!(
                     "{n} similar groups · {} reclaimable",
@@ -2331,20 +2464,54 @@ impl WinnowWindow {
     fn handle_event(&self, event: ScanEvent) {
         let imp = self.imp();
         match event {
-            ScanEvent::StageChanged { stage, .. } => {
+            ScanEvent::StageChanged {
+                stage,
+                index,
+                total,
+            } => {
+                let prev = imp.session.borrow().stage;
+                if matches!(prev, Some(Stage::FindingFiles)) {
+                    imp.scan_files_found
+                        .set(imp.session.borrow().progress_total);
+                }
+                if matches!(prev, Some(Stage::ComparingSizes)) {
+                    imp.scan_candidates.set(imp.session.borrow().progress_total);
+                }
                 imp.session.borrow_mut().stage = Some(stage);
                 imp.scan_file_bar.set_visible(false);
-                imp.scan_status.set_text(stage.title());
-                self.update_scan_steps(stage);
+                imp.scan_status.set_text(stage.headline());
+                imp.scan_subtitle
+                    .set_text(&format!("Step {index} of {total}"));
+                self.update_identical_steps(stage, None, None);
+                let base = (stage.index().saturating_sub(1) as f64) / Stage::total() as f64;
+                self.set_scan_ring(base);
             }
-            ScanEvent::Progress { done, total, .. } => {
+            ScanEvent::Progress {
+                done,
+                total,
+                eta_secs,
+                ..
+            } => {
+                {
+                    let mut s = imp.session.borrow_mut();
+                    s.progress_done = done;
+                    s.progress_total = total;
+                }
+                let stage = imp.session.borrow().stage.unwrap_or(Stage::FindingFiles);
                 let frac = if total == 0 {
                     0.0
                 } else {
                     (done as f64 / total as f64).clamp(0.0, 1.0)
                 };
-                imp.scan_bar.set_fraction(frac);
-                imp.scan_bar.set_text(Some(&format!("{done} of {total}")));
+                let base = (stage.index().saturating_sub(1) as f64) / Stage::total() as f64;
+                self.set_scan_ring(base + frac / Stage::total() as f64);
+                let mut subtitle = format!("Step {} of {}", stage.index(), Stage::total());
+                if let Some(eta) = crate::scan_progress::format_eta(eta_secs) {
+                    subtitle.push_str(" · ");
+                    subtitle.push_str(&eta);
+                }
+                imp.scan_subtitle.set_text(&subtitle);
+                self.update_identical_steps(stage, Some(done), Some(total));
             }
             ScanEvent::CurrentFile { path } => {
                 let display = crate::paths::prefer_host_path(&path);
@@ -2372,6 +2539,7 @@ impl WinnowWindow {
                 s.groups.extend(batch);
                 let n = s.groups.len();
                 drop(s);
+                self.refresh_scan_stats();
                 if n > 0 {
                     imp.review_btn.set_sensitive(true);
                     imp.results_header_btn.set_sensitive(true);
@@ -2379,10 +2547,21 @@ impl WinnowWindow {
             }
             ScanEvent::Warning(warning) => {
                 let (path, message) = match &warning {
-                    winnow_core::ScanWarning::Unreadable { path, message } => (path, message),
-                    winnow_core::ScanWarning::Skipped { path, reason } => (path, reason),
+                    winnow_core::ScanWarning::Unreadable { path, message } => {
+                        (path.clone(), message.clone())
+                    }
+                    winnow_core::ScanWarning::Skipped { path, reason } => {
+                        (path.clone(), reason.clone())
+                    }
                 };
-                self.toast(&format!("{} — {message}", path.display()));
+                imp.scan_warnings
+                    .borrow_mut()
+                    .push((path.clone(), message.clone()));
+                self.refresh_scan_warning_button();
+                // Keep a light toast for the first few only — Details holds the full list.
+                if imp.scan_warnings.borrow().len() <= 3 {
+                    self.toast(&format!("{} — {message}", path.display()));
+                }
             }
             ScanEvent::Finished(summary) => {
                 {
@@ -2401,8 +2580,15 @@ impl WinnowWindow {
                         s.active_journal = Some(batch);
                     }
                 }
+                self.set_scan_ring(1.0);
                 imp.scan_status.set_text("Done");
-                imp.scan_bar.set_fraction(1.0);
+                imp.scan_subtitle.set_text(&format!(
+                    "Step {} of {}",
+                    Stage::total(),
+                    Stage::total()
+                ));
+                self.update_identical_steps(Stage::GroupingResults, Some(1), Some(1));
+                self.refresh_scan_stats();
                 self.toast(&format!(
                     "{} groups · {} reclaimable · {} files",
                     summary.groups,
@@ -2428,27 +2614,265 @@ impl WinnowWindow {
         }
     }
 
-    fn update_scan_steps(&self, stage: Stage) {
-        let labels = [
+    fn reset_scan_progress_ui(&self, mode: ScanMode) {
+        let imp = self.imp();
+        imp.scan_warnings.borrow_mut().clear();
+        imp.scan_files_found.set(0);
+        imp.scan_candidates.set(0);
+        imp.scan_warning_btn.set_visible(false);
+        imp.review_btn.set_sensitive(false);
+        imp.results_header_btn.set_sensitive(false);
+        imp.scan_file.set_text("");
+        imp.scan_stat_dupes.set_text("0");
+        imp.scan_stat_groups.set_text("0");
+        imp.scan_stat_reclaim.set_text("0 B");
+        self.set_scan_ring(0.0);
+
+        // Rebuild step rows for identical (4) or similar (3).
+        while let Some(row) = imp.scan_steps_list.row_at_index(0) {
+            imp.scan_steps_list.remove(&row);
+        }
+        let titles: &[&str] = match mode {
+            ScanMode::Identical => &[
+                Stage::FindingFiles.title(),
+                Stage::ComparingSizes.title(),
+                Stage::CheckingContents.title(),
+                Stage::GroupingResults.title(),
+            ],
+            ScanMode::Similar => &["Finding images", "Hashing images", "Grouping results"],
+        };
+        let mut icons = Vec::with_capacity(titles.len());
+        let mut details = Vec::with_capacity(titles.len());
+        for title in titles {
+            let (row, icon, detail) = crate::scan_progress::make_step_row(title);
+            imp.scan_steps_list.append(&row);
+            icons.push(icon);
+            details.push(detail);
+        }
+        *imp.scan_step_icons.borrow_mut() = icons;
+        *imp.scan_step_details.borrow_mut() = details;
+
+        match mode {
+            ScanMode::Identical => {
+                imp.scan_status.set_text(Stage::FindingFiles.headline());
+                imp.scan_subtitle.set_text("Step 1 of 4");
+                self.update_identical_steps(Stage::FindingFiles, None, None);
+            }
+            ScanMode::Similar => {
+                imp.scan_status.set_text("Finding images");
+                imp.scan_subtitle.set_text("Step 1 of 3");
+                self.set_similar_step_state(0, 0, 0);
+            }
+        }
+    }
+
+    fn set_scan_ring(&self, fraction: f64) {
+        let imp = self.imp();
+        let frac = fraction.clamp(0.0, 1.0);
+        imp.scan_fraction.set(frac);
+        imp.scan_percent
+            .set_text(&format!("{:.0}%", (frac * 100.0).round()));
+        imp.scan_ring.queue_draw();
+    }
+
+    fn update_identical_steps(&self, stage: Stage, done: Option<u64>, total: Option<u64>) {
+        use crate::scan_progress::{set_step_kind, StepKind};
+        let imp = self.imp();
+        let icons = imp.scan_step_icons.borrow();
+        let details = imp.scan_step_details.borrow();
+        if icons.len() < 4 || details.len() < 4 {
+            return;
+        }
+        let stages = [
             Stage::FindingFiles,
             Stage::ComparingSizes,
             Stage::CheckingContents,
             Stage::GroupingResults,
         ];
-        let text = labels
-            .iter()
-            .map(|s| {
-                if *s == stage {
-                    format!("• {} (current)", s.title())
-                } else if s.index() < stage.index() {
-                    format!("✓ {}", s.title())
-                } else {
-                    format!("○ {}", s.title())
+        for (i, s) in stages.iter().enumerate() {
+            let kind = if s.index() < stage.index() {
+                StepKind::Done
+            } else if *s == stage {
+                StepKind::Active
+            } else {
+                StepKind::Todo
+            };
+            set_step_kind(&icons[i], kind);
+            let text = match (*s, kind, done, total) {
+                (Stage::FindingFiles, StepKind::Done, _, _) => {
+                    let n = imp.scan_files_found.get().max(total.unwrap_or(0));
+                    format!("{} files", crate::scan_progress::format_count(n))
                 }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        self.imp().scan_steps.set_text(&text);
+                (Stage::FindingFiles, StepKind::Active, Some(d), _) => {
+                    format!("{} files", crate::scan_progress::format_count(d))
+                }
+                (Stage::ComparingSizes, StepKind::Done, _, _) => {
+                    let n = imp.scan_candidates.get().max(total.unwrap_or(0));
+                    format!("{} possible matches", crate::scan_progress::format_count(n))
+                }
+                (Stage::ComparingSizes, StepKind::Active, Some(d), Some(t)) => {
+                    format!(
+                        "{} of {}",
+                        crate::scan_progress::format_count(d),
+                        crate::scan_progress::format_count(t)
+                    )
+                }
+                (Stage::CheckingContents, StepKind::Active, Some(d), Some(t)) => {
+                    format!(
+                        "{} of {}",
+                        crate::scan_progress::format_count(d),
+                        crate::scan_progress::format_count(t)
+                    )
+                }
+                (Stage::CheckingContents, StepKind::Done, _, _) => "Matched".into(),
+                (Stage::GroupingResults, StepKind::Active | StepKind::Done, _, _) => {
+                    let n = imp.session.borrow().groups.len();
+                    if n == 0 {
+                        "Working…".into()
+                    } else {
+                        format!("{} groups", crate::scan_progress::format_count(n as u64))
+                    }
+                }
+                (_, StepKind::Todo, _, _) => "Waiting".into(),
+                _ => String::new(),
+            };
+            details[i].set_text(&text);
+            if kind == StepKind::Active {
+                details[i].add_css_class("accent");
+                details[i].remove_css_class("dim-label");
+            } else {
+                details[i].remove_css_class("accent");
+                details[i].add_css_class("dim-label");
+            }
+        }
+    }
+
+    fn set_similar_step_state(&self, active: usize, done: u64, total: u64) {
+        use crate::scan_progress::{set_step_kind, StepKind};
+        let imp = self.imp();
+        let icons = imp.scan_step_icons.borrow();
+        let details = imp.scan_step_details.borrow();
+        for i in 0..icons.len().min(details.len()) {
+            let kind = if i < active {
+                StepKind::Done
+            } else if i == active {
+                StepKind::Active
+            } else {
+                StepKind::Todo
+            };
+            set_step_kind(&icons[i], kind);
+            let text = match (i, kind) {
+                (0, StepKind::Done) => "Images found".into(),
+                (0, StepKind::Active) => "Looking…".into(),
+                (1, StepKind::Active) if total > 0 => format!(
+                    "{} of {}",
+                    crate::scan_progress::format_count(done),
+                    crate::scan_progress::format_count(total)
+                ),
+                (1, StepKind::Done) => "Hashed".into(),
+                (2, StepKind::Active | StepKind::Done) => {
+                    let n = imp.session.borrow().similar_groups.len();
+                    if n == 0 {
+                        "Working…".into()
+                    } else {
+                        format!("{} groups", crate::scan_progress::format_count(n as u64))
+                    }
+                }
+                (_, StepKind::Todo) => "Waiting".into(),
+                _ => String::new(),
+            };
+            details[i].set_text(&text);
+            if kind == StepKind::Active {
+                details[i].add_css_class("accent");
+                details[i].remove_css_class("dim-label");
+            } else {
+                details[i].remove_css_class("accent");
+                details[i].add_css_class("dim-label");
+            }
+        }
+    }
+
+    fn refresh_scan_stats(&self) {
+        let imp = self.imp();
+        let session = imp.session.borrow();
+        let (dupes, groups, reclaim) = match session.mode {
+            ScanMode::Identical => {
+                let groups = session.groups.len() as u64;
+                let dupes: u64 = session
+                    .groups
+                    .iter()
+                    .map(|g| g.files.len().saturating_sub(1) as u64)
+                    .sum();
+                let reclaim: u64 = session.groups.iter().map(|g| g.reclaimable_bytes).sum();
+                (dupes, groups, reclaim)
+            }
+            ScanMode::Similar => {
+                let groups = session.similar_groups.len() as u64;
+                let dupes: u64 = session
+                    .similar_groups
+                    .iter()
+                    .map(|g| g.members.len().saturating_sub(1) as u64)
+                    .sum();
+                let reclaim: u64 = session
+                    .similar_groups
+                    .iter()
+                    .map(|g| g.reclaimable_bytes)
+                    .sum();
+                (dupes, groups, reclaim)
+            }
+        };
+        drop(session);
+        imp.scan_stat_dupes
+            .set_text(&crate::scan_progress::format_count(dupes));
+        imp.scan_stat_groups
+            .set_text(&crate::scan_progress::format_count(groups));
+        imp.scan_stat_reclaim.set_text(&format_bytes(reclaim));
+    }
+
+    fn refresh_scan_warning_button(&self) {
+        let imp = self.imp();
+        let n = imp.scan_warnings.borrow().len();
+        if n == 0 {
+            imp.scan_warning_btn.set_visible(false);
+            return;
+        }
+        let label = if n == 1 {
+            "1 file couldn’t be read · Details".to_string()
+        } else {
+            format!("{n} files couldn’t be read · Details")
+        };
+        imp.scan_warning_btn.set_label(&label);
+        imp.scan_warning_btn.set_visible(true);
+    }
+
+    fn show_scan_warnings(&self) {
+        let warnings = self.imp().scan_warnings.borrow().clone();
+        if warnings.is_empty() {
+            return;
+        }
+        let list = gtk::ListBox::new();
+        list.add_css_class("boxed-list");
+        list.set_selection_mode(gtk::SelectionMode::None);
+        for (path, message) in &warnings {
+            let row = adw::ActionRow::new();
+            row.set_title(&shorten_path(path, 64));
+            row.set_subtitle(message);
+            list.append(&row);
+        }
+        let scroll = gtk::ScrolledWindow::new();
+        scroll.set_min_content_height(220);
+        scroll.set_max_content_height(360);
+        scroll.set_propagate_natural_height(true);
+        scroll.set_child(Some(&list));
+        let dialog = adw::AlertDialog::new(
+            Some("Left Out"),
+            Some("These files could not be read and were left out of the results."),
+        );
+        dialog.set_extra_child(Some(&scroll));
+        dialog.add_response("close", "Close");
+        dialog.set_default_response(Some("close"));
+        dialog.set_close_response("close");
+        dialog.present(Some(self));
     }
 
     fn toggle_pause(&self) {
@@ -2461,12 +2885,10 @@ impl WinnowWindow {
             handle.resume();
             s.paused = false;
             imp.pause_btn.set_label("Pause");
-            imp.pause_btn.set_icon_name("media-playback-pause-symbolic");
         } else {
             handle.pause();
             s.paused = true;
             imp.pause_btn.set_label("Resume");
-            imp.pause_btn.set_icon_name("media-playback-start-symbolic");
         }
     }
 

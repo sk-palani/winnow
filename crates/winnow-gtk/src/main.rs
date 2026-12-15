@@ -8,6 +8,7 @@ mod group_item;
 mod keyring;
 mod paths;
 mod preview;
+mod scan_progress;
 mod session;
 mod similar_scan;
 mod thumbnails;
