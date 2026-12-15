@@ -200,49 +200,89 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
+/// Every Trash folder the file may have gone to: the home Trash, plus the ones GIO
+/// keeps on the file's own disk (`<disk>/.Trash-<uid>` and `<disk>/.Trash/<uid>`).
+/// Each comes with the disk's top folder, since `Path=` is relative to it there.
+fn trash_roots(original: &Path) -> Vec<(PathBuf, Option<PathBuf>)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut roots = vec![(xdg_trash_home(), None)];
+    let Some(parent) = original.parent() else {
+        return roots;
+    };
+    let Ok(dev) = fs::metadata(parent).map(|m| m.dev()) else {
+        return roots;
+    };
+    // The top folder of the disk is the highest ancestor still on the same device.
+    let mut top = parent.to_path_buf();
+    for ancestor in parent.ancestors().skip(1) {
+        match fs::metadata(ancestor) {
+            Ok(m) if m.dev() == dev => top = ancestor.to_path_buf(),
+            _ => break,
+        }
+    }
+    // /proc/self belongs to the current user.
+    let Ok(uid) = fs::metadata("/proc/self").map(|m| m.uid()) else {
+        return roots;
+    };
+    roots.push((top.join(format!(".Trash-{uid}")), Some(top.clone())));
+    roots.push((top.join(".Trash").join(uid.to_string()), Some(top)));
+    roots
+}
+
 fn find_trashed_file(original: &Path) -> Option<PathBuf> {
-    let trash = xdg_trash_home();
-    let info_dir = trash.join("info");
-    let files_dir = trash.join("files");
-    let entries = fs::read_dir(&info_dir).ok()?;
-    let original_s = original.to_string_lossy();
-    let mut best: Option<(u64, PathBuf)> = None;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("trashinfo") {
+    find_trashed_file_in(original, trash_roots(original))
+}
+
+fn find_trashed_file_in(
+    original: &Path,
+    roots: Vec<(PathBuf, Option<PathBuf>)>,
+) -> Option<PathBuf> {
+    let original_s = original.to_string_lossy().into_owned();
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for (trash, top) in roots {
+        let info_dir = trash.join("info");
+        let files_dir = trash.join("files");
+        let Ok(entries) = fs::read_dir(&info_dir) else {
             continue;
-        }
-        let mut body = String::new();
-        if fs::File::open(&path)
-            .and_then(|mut f| f.read_to_string(&mut body))
-            .is_err()
-        {
-            continue;
-        }
-        let mut matches = false;
-        let mut deletion_date = 0u64;
-        for line in body.lines() {
-            if let Some(rest) = line.strip_prefix("Path=") {
-                if percent_decode(rest) == original_s {
-                    matches = true;
-                }
+        };
+        let relative = top
+            .as_deref()
+            .and_then(|t| original.strip_prefix(t).ok())
+            .map(|r| r.to_string_lossy().into_owned());
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("trashinfo") {
+                continue;
             }
-            if line.starts_with("DeletionDate=") {
-                deletion_date = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
+            let mut body = String::new();
+            if fs::File::open(&path)
+                .and_then(|mut f| f.read_to_string(&mut body))
+                .is_err()
+            {
+                continue;
             }
-        }
-        if !matches {
-            continue;
-        }
-        let stem = path.file_stem()?.to_os_string();
-        let candidate = files_dir.join(stem);
-        if candidate.exists() {
-            match &best {
-                Some((ts, _)) if *ts >= deletion_date => {}
-                _ => best = Some((deletion_date, candidate)),
+            let matches = body.lines().any(|line| {
+                line.strip_prefix("Path=").is_some_and(|rest| {
+                    let decoded = percent_decode(rest);
+                    decoded == original_s || relative.as_deref() == Some(decoded.as_str())
+                })
+            });
+            if !matches {
+                continue;
+            }
+            let Some(stem) = path.file_stem() else {
+                continue;
+            };
+            let candidate = files_dir.join(stem);
+            if !candidate.exists() {
+                continue;
+            }
+            // The newest matching entry wins.
+            let when = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(t, _)| when >= *t) {
+                best = Some((when, candidate));
             }
         }
     }
@@ -306,8 +346,12 @@ pub fn undo_trash(batch: &TrashBatch) -> Result<usize, TrashError> {
                 let _ = fs::remove_file(&trash_file);
             }
         }
-        if let Some(name) = trash_file.file_name() {
-            let info = xdg_trash_home()
+        // The .trashinfo sits next to the `files` folder the item was in.
+        if let (Some(name), Some(root)) = (
+            trash_file.file_name(),
+            trash_file.parent().and_then(Path::parent),
+        ) {
+            let info = root
                 .join("info")
                 .join(format!("{}.trashinfo", Path::new(name).display()));
             let _ = fs::remove_file(info);
@@ -362,6 +406,40 @@ mod tests {
         assert!(batch.trash_file_is_some());
         undo_trash(&batch).unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn finds_and_restores_from_a_trash_on_the_files_own_disk() {
+        use std::os::unix::fs::MetadataExt;
+        let disk = tempdir().unwrap();
+        let Ok(uid) = fs::metadata("/proc/self").map(|m| m.uid()) else {
+            return;
+        };
+        let trash = disk.path().join(format!(".Trash-{uid}"));
+        fs::create_dir_all(trash.join("files")).unwrap();
+        fs::create_dir_all(trash.join("info")).unwrap();
+        let dir = disk.path().join("backups");
+        fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("Sample Paper (1).pdf");
+        // As GIO writes it: Path= relative to the disk's top folder.
+        fs::write(trash.join("files/Sample Paper (1).pdf"), b"pdf").unwrap();
+        fs::write(
+            trash.join("info/Sample Paper (1).pdf.trashinfo"),
+            "[Trash Info]\nPath=backups/Sample%20Paper%20%281%29.pdf\nDeletionDate=2026-12-15T12:00:00\n",
+        )
+        .unwrap();
+        let roots = vec![(trash.clone(), Some(disk.path().to_path_buf()))];
+        let found = find_trashed_file_in(&original, roots).expect("trash on the disk is searched");
+        let batch = TrashBatch {
+            items: vec![TrashedItem {
+                original: original.clone(),
+                size: 3,
+                trash_file: Some(found),
+            }],
+        };
+        undo_trash(&batch).unwrap();
+        assert_eq!(fs::read(&original).unwrap(), b"pdf");
+        assert!(!trash.join("info/Sample Paper (1).pdf.trashinfo").exists());
     }
 
     impl TrashBatch {

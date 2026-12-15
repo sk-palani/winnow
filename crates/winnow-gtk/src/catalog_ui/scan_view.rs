@@ -435,7 +435,7 @@ impl ScanView {
         row.set_title(path);
         row.set_title_lines(1);
         row.set_subtitle(message);
-        row.set_subtitle_lines(2);
+        row.set_subtitle_lines(0);
         row.add_prefix(&gtk::Image::from_icon_name(match kind {
             IssueKind::IoError => "dialog-error-symbolic",
             _ => "dialog-warning-symbolic",

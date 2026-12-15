@@ -12,6 +12,7 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -537,6 +538,9 @@ pub const DEFAULT_CATALOG_EXCLUDES: &[&str] = &[
     ".gradle",
     ".npm",
     ".cargo/registry",
+    // GNOME's own bookkeeping: thousands of odd "archive:host=…" names that only
+    // clutter search.
+    "gvfs-metadata",
 ];
 
 pub struct Catalog {
@@ -1426,8 +1430,38 @@ impl Catalog {
         query: &str,
         limit: usize,
     ) -> Result<Vec<SearchHit>, CatalogError> {
+        self.search_filtered(
+            &SearchFilter {
+                query: query.to_string(),
+                disks: disk.map(|d| vec![d]),
+                ..SearchFilter::default()
+            },
+            limit,
+        )
+    }
+
+    /// Search with filters. Words, wildcards and the hash query work as in
+    /// [`Catalog::search`]; a hash query ignores the other filters, because it
+    /// asks for every copy of one file.
+    pub fn search_filtered(
+        &self,
+        filter: &SearchFilter,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, CatalogError> {
+        self.search_cancellable(filter, limit, &AtomicBool::new(false))
+    }
+
+    /// Like [`Catalog::search_filtered`], and stops between disks once `cancel`
+    /// is set (a newer search has replaced this one). A catalog can hold millions
+    /// of rows, so disks are searched side by side on a few threads, each on its
+    /// own connection; results come back in disk and path order.
+    pub fn search_cancellable(
+        &self,
+        filter: &SearchFilter,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<SearchHit>, CatalogError> {
         let limit = limit.min(i64::MAX as usize) as i64;
-        let scope = disk.map(|d| d.0);
         let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<SearchHit> {
             let hash: Vec<u8> = r.get(3)?;
             Ok(SearchHit {
@@ -1438,31 +1472,188 @@ impl Catalog {
                 sampled: r.get::<_, i64>(4)? > 0,
             })
         };
-        if let Some(hash) = parse_hex_hash(query) {
+        if let Some(hash) = parse_hex_hash(filter.query.trim()) {
             let mut stmt = self.conn.prepare(
                 "SELECT d.label, f.path, f.size, f.hash, f.partial FROM files f
                  JOIN disks d ON d.id = f.disk_id
                  WHERE f.hash = ?1 AND f.partial >= 0 AND d.removed IS NULL
-                   AND (?3 IS NULL OR f.disk_id = ?3)
                  ORDER BY d.label, f.path LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![hash.as_slice(), limit, scope], map)?;
+            let rows = stmt.query_map(params![hash.as_slice(), limit], map)?;
             return Ok(rows.collect::<Result<Vec<_>, _>>()?);
         }
-        let escaped = query
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let mut stmt = self.conn.prepare(
+        if filter.is_empty() {
+            return Ok(Vec::new());
+        }
+        // ?1 is the limit and ?2 the disk; every other part is a parameter too.
+        // Cheap tests come first (size, type); the slow text matching runs on
+        // what is left. On millions of rows this order matters.
+        let mut clauses: Vec<String> = Vec::new();
+        let mut args: Vec<rusqlite::types::Value> = vec![limit.into(), 0i64.into()];
+        if let Some(min) = filter.min_size {
+            args.push((min.min(i64::MAX as u64) as i64).into());
+            clauses.push(format!("f.size >= ?{}", args.len()));
+        }
+        if let Some(max) = filter.max_size {
+            args.push((max.min(i64::MAX as u64) as i64).into());
+            clauses.push(format!("f.size <= ?{}", args.len()));
+        }
+        let exts: Vec<String> = filter
+            .extensions
+            .iter()
+            .map(|e| e.trim().trim_start_matches(['.', '*']).to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+        if !exts.is_empty() {
+            // Compare the end of the path with ".ext", one test per distinct
+            // extension length (a pattern match per extension is far slower
+            // over millions of rows).
+            let mut by_len: std::collections::BTreeMap<usize, Vec<String>> = Default::default();
+            for e in exts {
+                let dotted = format!(".{e}");
+                by_len
+                    .entry(dotted.chars().count())
+                    .or_default()
+                    .push(dotted);
+            }
+            let mut any = Vec::new();
+            for (len, list) in by_len {
+                let mut marks = Vec::new();
+                for d in list {
+                    args.push(d.into());
+                    marks.push(format!("?{}", args.len()));
+                }
+                any.push(format!(
+                    "lower(substr(f.path, -{len})) IN ({})",
+                    marks.join(",")
+                ));
+            }
+            clauses.push(format!("({})", any.join(" OR ")));
+        }
+        // Words are all required (in any order); `*` stands for any text and `?`
+        // for one character. Matching is case-insensitive for ASCII.
+        for pattern in search_patterns(&filter.query) {
+            args.push(pattern.into());
+            clauses.push(format!("f.path LIKE ?{} ESCAPE '\\'", args.len()));
+        }
+        let sql = format!(
             "SELECT d.label, f.path, f.size, f.hash, f.partial FROM files f
              JOIN disks d ON d.id = f.disk_id
-             WHERE f.path LIKE ?1 ESCAPE '\\' AND d.removed IS NULL
-               AND (?3 IS NULL OR f.disk_id = ?3)
-             ORDER BY d.label, f.path LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![format!("%{escaped}%"), limit, scope], map)?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+             WHERE f.disk_id = ?2 AND {}d.removed IS NULL
+             ORDER BY f.path LIMIT ?1",
+            clauses
+                .iter()
+                .map(|c| format!("{c} AND "))
+                .collect::<String>()
+        );
+
+        let ids: Vec<i64> = match &filter.disks {
+            Some(list) => list.iter().map(|d| d.0).collect(),
+            None => {
+                let mut st = self
+                    .conn
+                    .prepare("SELECT id FROM disks WHERE removed IS NULL")?;
+                let rows = st.query_map([], |r| r.get::<_, i64>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            }
+        };
+        let search_disk = |conn: &Connection, id: i64| -> Result<Vec<SearchHit>, CatalogError> {
+            let mut a = args.clone();
+            a[1] = id.into();
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(a), map)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        };
+        const WORKERS: usize = 4;
+        let next = AtomicUsize::new(0);
+        let work = |conn: &Connection| -> Result<Vec<SearchHit>, CatalogError> {
+            let mut out = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= ids.len() || cancel.load(Ordering::Relaxed) {
+                    return Ok(out);
+                }
+                out.extend(search_disk(conn, ids[i])?);
+            }
+        };
+        let mut hits: Vec<SearchHit> = if ids.len() <= 1 {
+            work(&self.conn)?
+        } else {
+            let path = self.path.clone();
+            std::thread::scope(|scope| {
+                let helpers: Vec<_> = (1..WORKERS.min(ids.len()))
+                    .map(|_| {
+                        scope.spawn(|| -> Result<Vec<SearchHit>, CatalogError> {
+                            let cat = Catalog::open(&path)?;
+                            work(&cat.conn)
+                        })
+                    })
+                    .collect();
+                let mut all = work(&self.conn)?;
+                for h in helpers {
+                    match h.join() {
+                        Ok(r) => all.extend(r?),
+                        Err(_) => {
+                            return Err(CatalogError::Io(std::io::Error::other(
+                                "a search thread stopped",
+                            )))
+                        }
+                    }
+                }
+                Ok::<_, CatalogError>(all)
+            })?
+        };
+        hits.sort_by(|a, b| (&a.disk, &a.path).cmp(&(&b.disk, &b.path)));
+        hits.truncate(limit as usize);
+        Ok(hits)
     }
+}
+
+/// What to look for in the catalog. Empty fields do not restrict anything.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchFilter {
+    /// Words and wildcards, as typed in the search box.
+    pub query: String,
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
+    /// File extensions, with or without a dot; any one may match.
+    pub extensions: Vec<String>,
+    /// Only these disks; `None` is every disk.
+    pub disks: Option<Vec<DiskId>>,
+}
+
+impl SearchFilter {
+    /// Nothing to search for: no words and no filter.
+    pub fn is_empty(&self) -> bool {
+        self.query.trim().is_empty()
+            && self.min_size.is_none()
+            && self.max_size.is_none()
+            && self.extensions.iter().all(|e| e.trim().is_empty())
+            && self.disks.is_none()
+    }
+}
+
+/// LIKE patterns for a search box: one per word, with `*` and `?` as wildcards.
+fn search_patterns(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(|word| {
+            let mut p = String::from("%");
+            for c in word.chars() {
+                match c {
+                    '*' => p.push('%'),
+                    '?' => p.push('_'),
+                    '\\' | '%' | '_' => {
+                        p.push('\\');
+                        p.push(c);
+                    }
+                    c => p.push(c),
+                }
+            }
+            p.push('%');
+            p
+        })
+        .collect()
 }
 
 const MIB: u64 = 1 << 20;
@@ -1846,6 +2037,103 @@ mod tests {
         assert_eq!(stats.reused, 1);
         assert_eq!(stats.removed, 1);
         assert!(cat.search("gone", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_understands_wildcards_and_several_words() {
+        let (_data, disk, mut cat, id) = setup();
+        fs::create_dir_all(disk.path().join("Downloads/Fedora-KDE-37")).unwrap();
+        fs::write(
+            disk.path()
+                .join("Downloads/Fedora-KDE-37/Fedora-KDE-37-1.7.iso"),
+            b"x",
+        )
+        .unwrap();
+        fs::write(disk.path().join("Downloads/notes.txt"), b"y").unwrap();
+        fs::write(disk.path().join("50%_off.txt"), b"z").unwrap();
+        scan(&mut cat, id, disk.path());
+        let n = |q: &str| cat.search(q, 10).unwrap().len();
+        assert_eq!(n("Fedora*.iso"), 1);
+        assert_eq!(n("fedora kde iso"), 1, "words in any order, any case");
+        assert_eq!(n("Fedora-KDE-37/Fedora-KDE-37-1.7.iso"), 1);
+        assert_eq!(n("notes.tx?"), 1);
+        assert_eq!(n("fedora notes"), 0, "every word must match");
+        assert_eq!(n("50%_"), 1, "percent and underscore stay literal");
+        assert_eq!(n("   "), 0);
+    }
+
+    #[test]
+    fn search_filters_by_size_type_and_disk() {
+        let data = tempdir().unwrap();
+        let mut cat = Catalog::open(data.path().join("catalog.db")).unwrap();
+        let (a, b) = (tempdir().unwrap(), tempdir().unwrap());
+        fs::write(a.path().join("movie.MKV"), vec![1u8; 5000]).unwrap();
+        fs::write(a.path().join("disk.iso"), vec![2u8; 9000]).unwrap();
+        fs::write(a.path().join("small.iso"), b"s").unwrap();
+        fs::write(a.path().join("notes.txt"), vec![3u8; 100]).unwrap();
+        fs::write(b.path().join("other.iso"), vec![4u8; 9000]).unwrap();
+        let id_a = cat.upsert_disk("A", &DiskIdentity::default()).unwrap();
+        let id_b = cat.upsert_disk("B", &DiskIdentity::default()).unwrap();
+        scan(&mut cat, id_a, a.path());
+        scan(&mut cat, id_b, b.path());
+        let n = |f: SearchFilter| cat.search_filtered(&f, 50).unwrap().len();
+        let base = SearchFilter::default();
+        assert_eq!(n(base.clone()), 0, "no words and no filter finds nothing");
+        let exts = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            n(SearchFilter {
+                extensions: exts(&["iso"]),
+                ..base.clone()
+            }),
+            3
+        );
+        assert_eq!(
+            n(SearchFilter {
+                extensions: exts(&[".ISO", "*.mkv"]),
+                ..base.clone()
+            }),
+            4,
+            "dots, stars and case do not matter; any extension may match"
+        );
+        assert_eq!(
+            n(SearchFilter {
+                extensions: exts(&["iso"]),
+                min_size: Some(1000),
+                ..base.clone()
+            }),
+            2
+        );
+        assert_eq!(
+            n(SearchFilter {
+                min_size: Some(100),
+                max_size: Some(5000),
+                ..base.clone()
+            }),
+            2
+        );
+        assert_eq!(
+            n(SearchFilter {
+                extensions: exts(&["iso"]),
+                disks: Some(vec![id_b]),
+                ..base.clone()
+            }),
+            1
+        );
+        assert_eq!(
+            n(SearchFilter {
+                disks: Some(vec![]),
+                ..base.clone()
+            }),
+            0
+        );
+        assert_eq!(
+            n(SearchFilter {
+                query: "disk".into(),
+                extensions: exts(&["iso"]),
+                ..base
+            }),
+            1
+        );
     }
 
     #[test]

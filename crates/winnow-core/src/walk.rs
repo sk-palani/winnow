@@ -158,6 +158,8 @@ pub(crate) fn walk_roots(
                     total: files_seen,
                     bytes_done: 0,
                     eta_secs: None,
+                    pass: 1,
+                    passes: 1,
                 });
                 last_sample = Instant::now();
             }

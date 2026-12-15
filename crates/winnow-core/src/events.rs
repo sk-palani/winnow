@@ -35,6 +35,16 @@ impl Stage {
             Self::GroupingResults => "Grouping results",
         }
     }
+
+    /// Larger progress-page heading (screen 3).
+    pub fn headline(self) -> &'static str {
+        match self {
+            Self::FindingFiles => "Finding files",
+            Self::ComparingSizes => "Comparing sizes",
+            Self::CheckingContents => "Checking file contents",
+            Self::GroupingResults => "Grouping results",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -42,6 +52,10 @@ impl Stage {
 pub enum ScanWarning {
     Unreadable { path: PathBuf, message: String },
     Skipped { path: PathBuf, reason: String },
+}
+
+fn one() -> u8 {
+    1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -57,9 +71,22 @@ pub enum ScanEvent {
         total: u64,
         bytes_done: u64,
         eta_secs: Option<u64>,
+        /// Which pass of the stage this is (1-based). Checking contents runs three:
+        /// start of file, end of file, whole file; `done`/`total` restart in each.
+        #[serde(default = "one")]
+        pass: u8,
+        #[serde(default = "one")]
+        passes: u8,
     },
     CurrentFile {
         path: PathBuf,
+    },
+    /// A large file is being read in full: how far along it is. Sent every so
+    /// often so a multi-gigabyte file does not look like a stall.
+    Reading {
+        path: PathBuf,
+        done: u64,
+        total: u64,
     },
     GroupsFound(Vec<DuplicateGroup>),
     Warning(ScanWarning),

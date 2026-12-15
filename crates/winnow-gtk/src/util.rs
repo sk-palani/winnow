@@ -24,13 +24,31 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// The end of a path, cut to at most `max` characters (for lists where a full
+/// path will not fit, such as the scan warnings).
 pub fn shorten_path(path: &Path, max: usize) -> String {
     let s = path.display().to_string();
-    if s.len() <= max {
+    let len = s.chars().count();
+    if len <= max {
         return s;
     }
     let keep = max.saturating_sub(1);
-    format!("…{}", &s[s.len().saturating_sub(keep)..])
+    format!("…{}", s.chars().skip(len - keep).collect::<String>())
+}
+
+/// A string cut to at most `max` characters by dropping its middle, so the start
+/// and the end (the file name) both stay visible.
+pub fn shorten_middle(s: &str, max: usize) -> String {
+    let len = s.chars().count();
+    if len <= max || max < 3 {
+        return s.to_string();
+    }
+    let keep = max - 1;
+    let tail = keep * 2 / 3;
+    let head = keep - tail;
+    let start: String = s.chars().take(head).collect();
+    let end: String = s.chars().skip(len - tail).collect();
+    format!("{start}…{end}")
 }
 
 /// GIcon for a path using the content-type / file info icon theme.

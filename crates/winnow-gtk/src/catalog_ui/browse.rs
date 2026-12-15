@@ -141,7 +141,7 @@ impl Browse {
         top.append(&open_files);
 
         let search = gtk::SearchEntry::new();
-        search.set_placeholder_text(Some("Search this disk by name"));
+        search.set_placeholder_text(Some("Search this disk (words, * and ? work)"));
         search.update_property(&[gtk::accessible::Property::Label("Search this disk")]);
 
         let chips = gtk::FlowBox::new();
@@ -756,7 +756,7 @@ impl Browse {
                 .map(|t| format!("{t} vault · "))
                 .unwrap_or_default();
             row.set_subtitle(&format!("{tool}{detail} · {place}"));
-            row.set_subtitle_lines(2);
+            row.set_subtitle_lines(0);
             row.add_prefix(&gtk::Image::from_icon_name(if e.encrypted.is_some() {
                 "channel-secure-symbolic"
             } else if e.is_dir {
@@ -848,7 +848,7 @@ impl Browse {
                 if dir.is_empty() { "Top of disk" } else { &dir },
                 format_bytes(hit.size)
             ));
-            row.set_subtitle_lines(2);
+            row.set_subtitle_lines(0);
             row.add_prefix(&gtk::Image::from_icon_name(file_icon(&hit.path)));
             let go = gtk::Button::from_icon_name("folder-open-symbolic");
             go.add_css_class("flat");
@@ -977,50 +977,7 @@ impl Browse {
     /// Open the folder holding `path` on the real disk, with the item selected when the
     /// file manager supports it. The disk must be plugged in.
     fn reveal_in_files(self: &Rc<Self>, path: &str) {
-        let Some(uuid) = self.fs_uuid.clone() else {
-            return (self.toast)("This entry has no disk to open");
-        };
-        let (this, rel) = (self.clone(), path.to_string());
-        glib::spawn_future_local(async move {
-            let mount = gio::spawn_blocking(move || find_mount(&uuid))
-                .await
-                .ok()
-                .flatten();
-            let Some(mount) = mount else {
-                return (this.toast)("The disk is not plugged in");
-            };
-            let full = mount.join(&rel);
-            if !full.exists() {
-                return (this.toast)("That item is no longer on the disk. Resync to update");
-            }
-            let uri = gio::File::for_path(&full).uri();
-            // org.freedesktop.FileManager1 selects the item in its folder.
-            let selected = async {
-                let bus = gio::bus_get_future(gio::BusType::Session).await.ok()?;
-                bus.call_future(
-                    Some("org.freedesktop.FileManager1"),
-                    "/org/freedesktop/FileManager1",
-                    "org.freedesktop.FileManager1",
-                    "ShowItems",
-                    Some(&(vec![uri.to_string()], "").to_variant()),
-                    None,
-                    gio::DBusCallFlags::NONE,
-                    5000,
-                )
-                .await
-                .ok()
-            }
-            .await;
-            if selected.is_none() {
-                let folder = full.parent().unwrap_or(&full);
-                let uri = gio::File::for_path(folder).uri();
-                if let Err(e) =
-                    gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>)
-                {
-                    (this.toast)(&format!("Could not open Files: {e}"));
-                }
-            }
-        });
+        reveal_in_files(self.fs_uuid.clone(), path.to_string(), self.toast.clone());
     }
 
     fn open_in_files(&self) {
@@ -1034,4 +991,52 @@ impl Browse {
             (self.toast)(&format!("Could not open Files: {e}"));
         }
     }
+}
+
+/// Open the folder holding `path` on the real disk with `uuid`, with the item
+/// selected when the file manager supports it. The disk must be plugged in.
+pub(super) fn reveal_in_files(uuid: Option<String>, path: String, toast: super::Toast) {
+    let Some(uuid) = uuid else {
+        return toast("This entry has no disk to open");
+    };
+    glib::spawn_future_local(async move {
+        let mount = gio::spawn_blocking(move || find_mount(&uuid))
+            .await
+            .ok()
+            .flatten();
+        let Some(mount) = mount else {
+            return toast("The disk is not plugged in");
+        };
+        let full = mount.join(&path);
+        if !full.exists() {
+            return toast("That item is no longer on the disk. Resync to update");
+        }
+        let uri = gio::File::for_path(&full).uri();
+        // org.freedesktop.FileManager1 selects the item in its folder.
+        let selected = async {
+            let bus = gio::bus_get_future(gio::BusType::Session).await.ok()?;
+            bus.call_future(
+                Some("org.freedesktop.FileManager1"),
+                "/org/freedesktop/FileManager1",
+                "org.freedesktop.FileManager1",
+                "ShowItems",
+                Some(&(vec![uri.to_string()], "").to_variant()),
+                None,
+                gio::DBusCallFlags::NONE,
+                5000,
+            )
+            .await
+            .ok()
+        }
+        .await;
+        if selected.is_none() {
+            let folder = full.parent().unwrap_or(&full);
+            let uri = gio::File::for_path(folder).uri();
+            if let Err(e) =
+                gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>)
+            {
+                toast(&format!("Could not open Files: {e}"));
+            }
+        }
+    });
 }

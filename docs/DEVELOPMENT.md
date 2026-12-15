@@ -134,11 +134,9 @@ for f in dark/*.svg; do rsvg-convert "$f" -o "png/dark/$(basename "${f%.svg}.png
 
 ## Current status
 
-M2 identical-files UI is in the tree: welcome → setup → scan → results, Trash + Undo, hard-link confirm, journal, **Saved Sessions**.
+Identical files (**M0–M2**) and similar images (**M5**) are in the tree: welcome → setup → scan → results / grid / compare, Trash + Undo, journal, Saved Sessions, and last-setup restore on launch.
 
-Matching folders are specified (SPEC §3, milestone **M6**) — fingerprint trees from the identical scan, no second full read.
-
-**In progress:** **M5 Similar images** (dHash / BK-tree core → grid UI). M3 Smart Select and M4 live scan remain in the milestone list for after M5’s first slice.
+Still ahead: Smart Select polish (**M3**), live-scan streaming (**M4**), matching folders (**M6**), Flathub extras (**M7**).
 
 ```sh
 cargo test -p winnow-core -p winnow-cli
@@ -146,7 +144,7 @@ cargo run -p winnow-cli -- scan ~/some/dir --pretty
 ./scripts/run-app.sh          # host GTK, or Flatpak SDK fallback
 ```
 
-`./scripts/run-app.sh` grants `--filesystem=home` and `--filesystem=xdg-run/gvfsd` so the folder picker works inside the GNOME SDK. Saved setups live in `~/.local/share/winnow/sessions/`.
+`./scripts/run-app.sh` grants `--filesystem=home` and `--filesystem=xdg-run/gvfsd` so the folder picker works inside the GNOME SDK. Saved setups live in `~/.local/share/winnow/sessions/`; the previous folders and options are restored from `~/.local/share/winnow/last-session.json`.
 
 ## Optional features
 
