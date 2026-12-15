@@ -69,12 +69,21 @@ struct Disks {
     removed_rows: RefCell<Vec<adw::ActionRow>>,
     add_btn: gtk::Button,
     search: gtk::SearchEntry,
+    /// Disks that are plugged in now, then the ones on the shelf (`list`).
+    list_plugged: gtk::ListBox,
+    plugged_head: gtk::Label,
+    shelf_head: gtk::Label,
+    /// How many rows `list_plugged` holds: `ctx.disks` lists those first.
+    plugged_count: Cell<usize>,
     list: gtk::ListBox,
     /// Totals across all disks above the list: disks, files, size, plugged in.
     summary: gtk::Box,
     summary_values: [gtk::Label; 4],
     summary_note: gtk::Label,
     empty: adw::StatusPage,
+    /// Shown instead of `empty` until the first read of the catalog has finished,
+    /// so a slow load does not claim there are no disks.
+    loading: adw::StatusPage,
     overview: gtk::Box,
     results_box: gtk::Box,
     results: gtk::ListBox,
@@ -143,11 +152,16 @@ pub fn push_disks_page(
         removed_rows: RefCell::new(Vec::new()),
         add_btn: gtk::Button::with_label("Add Disk…"),
         search: gtk::SearchEntry::new(),
+        list_plugged: gtk::ListBox::new(),
+        plugged_head: gtk::Label::new(Some("Plugged In")),
+        shelf_head: gtk::Label::new(Some("On the Shelf")),
+        plugged_count: Cell::new(0),
         list: gtk::ListBox::new(),
         summary: gtk::Box::new(gtk::Orientation::Vertical, 8),
         summary_values: std::array::from_fn(|_| gtk::Label::new(Some("–"))),
         summary_note: gtk::Label::new(None),
         empty: adw::StatusPage::new(),
+        loading: adw::StatusPage::new(),
         overview: gtk::Box::new(gtk::Orientation::Vertical, 12),
         results_box: gtk::Box::new(gtk::Orientation::Vertical, 8),
         results: gtk::ListBox::new(),
@@ -188,15 +202,29 @@ pub fn push_disks_page(
     ctx.status.set_visible(false);
     ctx.bar.set_visible(false);
 
-    ctx.list.add_css_class("boxed-list");
-    ctx.list.set_selection_mode(gtk::SelectionMode::None);
-    let c = ctx.clone();
-    ctx.list.connect_row_activated(move |_, row| {
-        let disk = c.disks.borrow().get(row.index() as usize).cloned();
-        if let Some(disk) = disk {
-            push_detail(&c, disk, None);
-        }
-    });
+    for (list, head) in [
+        (&ctx.list_plugged, &ctx.plugged_head),
+        (&ctx.list, &ctx.shelf_head),
+    ] {
+        list.add_css_class("boxed-list");
+        list.set_selection_mode(gtk::SelectionMode::None);
+        head.add_css_class("heading");
+        head.set_halign(gtk::Align::Start);
+        head.set_visible(false);
+        list.set_visible(false);
+    }
+    // `ctx.disks` holds the plugged-in disks first, then the shelf.
+    for shelf in [false, true] {
+        let c = ctx.clone();
+        let list = if shelf { &ctx.list } else { &ctx.list_plugged };
+        list.connect_row_activated(move |_, row| {
+            let offset = if shelf { c.plugged_count.get() } else { 0 };
+            let disk = c.disks.borrow().get(offset + row.index() as usize).cloned();
+            if let Some(disk) = disk {
+                push_detail(&c, disk, None);
+            }
+        });
+    }
 
     ctx.empty.set_icon_name(Some("drive-harddisk-symbolic"));
     ctx.empty.set_title("No Disks Yet");
@@ -214,6 +242,9 @@ pub fn push_disks_page(
 
     build_summary(&ctx);
     ctx.overview.append(&ctx.summary);
+    ctx.overview.append(&ctx.plugged_head);
+    ctx.overview.append(&ctx.list_plugged);
+    ctx.overview.append(&ctx.shelf_head);
     ctx.overview.append(&ctx.list);
     ctx.removed_list.add_css_class("boxed-list");
     ctx.removed_list
@@ -226,6 +257,16 @@ pub fn push_disks_page(
     ctx.removed_list.append(&ctx.removed_row);
     ctx.overview.append(&ctx.removed_list);
     ctx.overview.append(&ctx.empty);
+    ctx.empty.set_visible(false);
+    let spinner = gtk::Spinner::new();
+    spinner.set_spinning(true);
+    spinner.set_size_request(48, 48);
+    spinner.set_halign(gtk::Align::Center);
+    ctx.loading.set_title("Reading the Catalog…");
+    ctx.loading
+        .set_description(Some("This can take a moment for a large catalog."));
+    ctx.loading.set_child(Some(&spinner));
+    ctx.overview.append(&ctx.loading);
 
     ctx.results.add_css_class("boxed-list");
     ctx.results.set_selection_mode(gtk::SelectionMode::None);
@@ -301,20 +342,15 @@ struct RowInfo {
 
 type DiskRows = (Vec<(DiskSummary, RowInfo)>, Vec<DiskSummary>);
 
+/// The quick part of the list: the per-disk summary and the size figures of the last
+/// sync. What a disk holds (types, encrypted folders, mode) is read afterwards, one
+/// disk at a time, by `read_detail`.
 fn read_disks() -> Result<DiskRows, String> {
     let cat = Catalog::open_default().map_err(|e| e.to_string())?;
     let disks = cat.list_disks().map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(disks.len());
     for d in disks {
-        let mut info = RowInfo {
-            types: cat.disk_types(d.id).unwrap_or_default(),
-            mode: cat.disk_scan_mode(d.id).ok().flatten(),
-            encrypted: cat
-                .encrypted_folders(d.id)
-                .map(|v| v.iter().map(|e| e.3).sum())
-                .unwrap_or(0),
-            ..RowInfo::default()
-        };
+        let mut info = RowInfo::default();
         if let Ok(Some(scan)) = cat.latest_scan(d.id) {
             info.fs_total = scan.fs_total;
             info.fs_free = scan.fs_free;
@@ -326,24 +362,52 @@ fn read_disks() -> Result<DiskRows, String> {
     Ok((out, removed))
 }
 
+/// The slow part for one disk: what it holds, its encrypted folders, how it was synced.
+fn read_detail(cat: &Catalog, id: winnow_core::DiskId) -> RowInfo {
+    RowInfo {
+        types: cat.disk_types(id).unwrap_or_default(),
+        mode: cat.disk_scan_mode(id).ok().flatten(),
+        encrypted: cat
+            .encrypted_folders(id)
+            .map(|v| v.iter().map(|e| e.3).sum())
+            .unwrap_or(0),
+        ..RowInfo::default()
+    }
+}
+
 /// Read the catalog off the main thread (a large one is slow to read from a cold
-/// disk cache) and fill the list when it arrives.
+/// disk cache). The list appears as soon as the quick part is read; the figures
+/// that take longer fill in row by row.
 fn refresh_list(ctx: &Rc<Disks>) {
     let generation = ctx.list_gen.get() + 1;
     ctx.list_gen.set(generation);
     let ctx = ctx.clone();
     glib::spawn_future_local(async move {
-        let result = gio::spawn_blocking(read_disks)
+        // `lsblk` is quick: asking now lets the list start out grouped.
+        let (result, filesystems) = gio::spawn_blocking(|| (read_disks(), list_filesystems()))
             .await
-            .unwrap_or_else(|_| Err("the catalog reader stopped".into()));
+            .unwrap_or_else(|_| (Err("the catalog reader stopped".into()), Vec::new()));
         // A newer refresh supersedes this answer.
-        if ctx.list_gen.get() == generation {
-            apply_disks(&ctx, result);
+        if ctx.list_gen.get() != generation {
+            return;
         }
+        let shown = apply_disks(&ctx, result, &filesystems);
+        fill_details(&ctx, generation, shown).await;
     });
 }
 
-fn apply_disks(ctx: &Rc<Disks>, result: Result<DiskRows, String>) {
+/// A row on the page and what it was built from, so its details can be filled in later.
+struct Shown {
+    row: adw::ActionRow,
+    disk: DiskSummary,
+    info: RowInfo,
+}
+
+fn apply_disks(
+    ctx: &Rc<Disks>,
+    result: Result<DiskRows, String>,
+    filesystems: &[winnow_core::DetectedFs],
+) -> Vec<Shown> {
     let (rows, removed) = match result {
         Ok(d) => d,
         Err(e) => {
@@ -353,20 +417,97 @@ fn apply_disks(ctx: &Rc<Disks>, result: Result<DiskRows, String>) {
     };
     fill_removed(ctx, &removed);
     *ctx.removed.borrow_mut() = removed;
-    while let Some(child) = ctx.list.first_child() {
-        ctx.list.remove(&child);
+    for list in [&ctx.list_plugged, &ctx.list] {
+        while let Some(child) = list.first_child() {
+            list.remove(&child);
+        }
     }
-    // One "Plugged in" marker per row, shown once the check below has run.
-    let mut markers: Vec<RowMarks> = Vec::new();
-    for (disk, info) in &rows {
-        let (row, marks) = disk_row(disk, info);
-        ctx.list.append(&row);
-        markers.push(marks);
+
+    // Plugged in now (the filesystem is found by its UUID), and what that says about
+    // the drive for entries recorded before it was known.
+    let found_fs = |disk: &DiskSummary| {
+        disk.identity.fs_uuid.as_deref().and_then(|u| {
+            filesystems
+                .iter()
+                .find(|f| f.identity.fs_uuid.as_deref() == Some(u))
+        })
+    };
+    let (mut plugged, mut shelved) = (Vec::new(), Vec::new());
+    let mut backfill = Vec::new();
+    for (mut disk, info) in rows {
+        let fs = found_fs(&disk);
+        if let Some(fs) = fs {
+            if disk.identity.external.is_none()
+                || disk.identity.media.is_none()
+                || disk.identity.tech.is_none()
+            {
+                backfill.push((
+                    disk.id,
+                    disk.identity.external.is_none().then_some(fs.external),
+                    disk.identity
+                        .media
+                        .is_none()
+                        .then_some(fs.identity.media)
+                        .flatten(),
+                    disk.identity
+                        .tech
+                        .is_none()
+                        .then_some(fs.identity.tech)
+                        .flatten(),
+                ));
+            }
+            disk.identity.external = disk.identity.external.or(Some(fs.external));
+            disk.identity.media = disk.identity.media.or(fs.identity.media);
+            disk.identity.tech = disk.identity.tech.or(fs.identity.tech);
+            plugged.push((disk, info));
+        } else {
+            shelved.push((disk, info));
+        }
     }
-    let disks: Vec<DiskSummary> = rows.iter().map(|r| r.0.clone()).collect();
+    if !backfill.is_empty() {
+        glib::spawn_future_local(async move {
+            let _ = gio::spawn_blocking(move || {
+                if let Ok(cat) = Catalog::open_default() {
+                    for (id, external, media, tech) in backfill {
+                        if let Some(e) = external {
+                            let _ = cat.set_disk_external(id, e);
+                        }
+                        if let Some(k) = media {
+                            let _ = cat.fill_disk_media(id, k);
+                        }
+                        if let Some(t) = tech {
+                            let _ = cat.fill_disk_tech(id, t);
+                        }
+                    }
+                }
+            })
+            .await;
+        });
+    }
+
+    let n_plugged = plugged.len();
+    let mut shown = Vec::new();
+    for (list, group, is_plugged) in [
+        (&ctx.list_plugged, plugged, true),
+        (&ctx.list, shelved, false),
+    ] {
+        for (disk, info) in group {
+            let row = disk_row(&disk, &info, is_plugged);
+            list.append(&row);
+            shown.push(Shown { row, disk, info });
+        }
+    }
+    ctx.plugged_count.set(n_plugged);
+    let disks: Vec<DiskSummary> = shown.iter().map(|s| s.disk.clone()).collect();
     let has = !disks.is_empty();
-    ctx.list.set_visible(has);
+    ctx.list_plugged.set_visible(n_plugged > 0);
+    ctx.plugged_head.set_visible(n_plugged > 0);
+    ctx.list.set_visible(disks.len() > n_plugged);
+    // A second heading is only needed when there is something above it.
+    ctx.shelf_head
+        .set_visible(n_plugged > 0 && disks.len() > n_plugged);
     ctx.summary.set_visible(has);
+    ctx.loading.set_visible(false);
     ctx.empty.set_visible(!has);
     // One suggested action per view: the status page owns it while empty.
     if has {
@@ -374,7 +515,14 @@ fn apply_disks(ctx: &Rc<Disks>, result: Result<DiskRows, String>) {
     } else {
         ctx.add_btn.remove_css_class("suggested-action");
     }
-    fill_summary(ctx, &disks, None);
+    *ctx.plugged_now.borrow_mut() = Some(
+        disks
+            .iter()
+            .take(n_plugged)
+            .map(|d| d.label.clone())
+            .collect(),
+    );
+    fill_summary(ctx, &disks, Some(n_plugged));
     *ctx.disks.borrow_mut() = disks.clone();
     ctx.filters.set_disks(
         &disks
@@ -383,100 +531,44 @@ fn apply_disks(ctx: &Rc<Disks>, result: Result<DiskRows, String>) {
             .collect::<Vec<_>>(),
     );
     if let Some(b) = ctx.filter_box.borrow().as_ref() {
-        b.set_visible(!disks.is_empty());
+        b.set_visible(has);
     }
-
-    // Which disks are plugged in needs `lsblk`: ask off the main thread. It also
-    // tells external drives from internal ones for entries recorded before that
-    // was known.
-    if has {
-        let ctx = ctx.clone();
-        glib::spawn_future_local(async move {
-            type Wanted = (
-                winnow_core::DiskId,
-                Option<String>,
-                Option<bool>,
-                Option<MediaKind>,
-                bool,
-            );
-            let wanted: Vec<Wanted> = markers
-                .iter()
-                .map(|m| {
-                    (
-                        m.id,
-                        m.uuid.clone(),
-                        m.external,
-                        m.media,
-                        m.identity.tech.is_some(),
-                    )
-                })
-                .collect();
-            let found = gio::spawn_blocking(move || {
-                let filesystems = list_filesystems();
-                let mut out = Vec::new();
-                for (id, uuid, known, known_media, has_tech) in wanted {
-                    let fs = uuid.as_deref().and_then(|u| {
-                        filesystems
-                            .iter()
-                            .find(|f| f.identity.fs_uuid.as_deref() == Some(u))
-                    });
-                    if let Some(fs) = fs {
-                        if known.is_none() || known_media.is_none() || !has_tech {
-                            if let Ok(cat) = Catalog::open_default() {
-                                if known.is_none() {
-                                    let _ = cat.set_disk_external(id, fs.external);
-                                }
-                                if let (None, Some(k)) = (known_media, fs.identity.media) {
-                                    let _ = cat.fill_disk_media(id, k);
-                                }
-                                if let (false, Some(t)) = (has_tech, fs.identity.tech) {
-                                    let _ = cat.fill_disk_tech(id, t);
-                                }
-                            }
-                        }
-                    }
-                    out.push(fs.map(|f| (f.external, f.identity.media, f.identity.tech)));
-                }
-                out
-            })
-            .await
-            .unwrap_or_default();
-            for (m, fs) in markers.iter().zip(&found) {
-                m.plugged.set_visible(fs.is_some());
-                if let (Some((external, media, tech)), true) =
-                    (fs, m.media.is_none() || m.identity.tech.is_none())
-                {
-                    let mut identity = m.identity.clone();
-                    identity.external = identity.external.or(Some(*external));
-                    identity.media = identity.media.or(*media);
-                    identity.tech = identity.tech.or(*tech);
-                    set_kind_icon(&m.kind, &identity);
-                }
-            }
-            let now: std::collections::HashSet<String> = markers
-                .iter()
-                .zip(&found)
-                .filter(|(_, f)| f.is_some())
-                .filter_map(|(m, _)| disks.iter().find(|d| d.id == m.id))
-                .map(|d| d.label.clone())
-                .collect();
-            *ctx.plugged_now.borrow_mut() = Some(now);
-            // Search results shown before the check finished get their badge now.
-            run_search(&ctx);
-            fill_summary(&ctx, &disks, Some(found.iter().flatten().count()));
-        });
-    }
+    // Search results shown before the check finished get their badge now.
+    run_search(ctx);
+    shown
 }
 
-/// Widgets of a disk row that are updated after the plugged-in check.
-struct RowMarks {
-    id: winnow_core::DiskId,
-    uuid: Option<String>,
-    external: Option<bool>,
-    media: Option<MediaKind>,
-    identity: DiskIdentity,
-    plugged: gtk::Image,
-    kind: gtk::Image,
+/// Reads what each disk holds, plugged-in ones first, and shows it as it arrives.
+async fn fill_details(ctx: &Rc<Disks>, generation: u64, mut shown: Vec<Shown>) {
+    if shown.is_empty() {
+        return;
+    }
+    let ids: Vec<_> = shown.iter().map(|s| s.disk.id).collect();
+    let (tx, rx) = async_channel::unbounded::<(usize, RowInfo)>();
+    let worker = gio::spawn_blocking(move || {
+        let Ok(cat) = Catalog::open_default() else {
+            return;
+        };
+        for (i, id) in ids.into_iter().enumerate() {
+            if tx.send_blocking((i, read_detail(&cat, id))).is_err() {
+                return;
+            }
+        }
+    });
+    while let Ok((i, detail)) = rx.recv().await {
+        // Stop if the list was rebuilt meanwhile.
+        if ctx.list_gen.get() != generation {
+            break;
+        }
+        if let Some(item) = shown.get_mut(i) {
+            item.info.types = detail.types;
+            item.info.mode = detail.mode;
+            item.info.encrypted = detail.encrypted;
+            item.row
+                .set_subtitle(&disk_subtitle(&item.disk, &item.info));
+        }
+    }
+    let _ = worker.await;
 }
 
 /// The icon says what kind of source this is: a folder, an external or internal
@@ -560,12 +652,8 @@ fn fill_summary(ctx: &Rc<Disks>, disks: &[DiskSummary], plugged: Option<usize>) 
     ctx.summary_note.set_text(&notes.join(" · "));
 }
 
-fn disk_row(disk: &DiskSummary, info: &RowInfo) -> (adw::ActionRow, RowMarks) {
-    let row = adw::ActionRow::new();
-    row.set_use_markup(false);
-    row.set_title(&disk.label);
-    row.set_activatable(true);
-
+/// The three lines under a disk's name.
+fn disk_subtitle(disk: &DiskSummary, info: &RowInfo) -> String {
     // Line 1: what is recorded, against the size of the drive.
     let mut size = format_bytes(disk.total_bytes);
     if let Some(total) = info.fs_total {
@@ -625,7 +713,15 @@ fn disk_row(disk: &DiskSummary, info: &RowInfo) -> (adw::ActionRow, RowMarks) {
         lines.push(line2);
     }
     lines.push(line3.join(" · "));
-    row.set_subtitle(&lines.join("\n"));
+    lines.join("\n")
+}
+
+fn disk_row(disk: &DiskSummary, info: &RowInfo, is_plugged: bool) -> adw::ActionRow {
+    let row = adw::ActionRow::new();
+    row.set_use_markup(false);
+    row.set_title(&disk.label);
+    row.set_activatable(true);
+    row.set_subtitle(&disk_subtitle(disk, info));
     row.set_subtitle_lines(3);
     let kind = gtk::Image::new();
     set_kind_icon(&kind, &disk.identity);
@@ -637,7 +733,7 @@ fn disk_row(disk: &DiskSummary, info: &RowInfo) -> (adw::ActionRow, RowMarks) {
     plugged.set_valign(gtk::Align::Center);
     plugged.set_tooltip_text(Some("Plugged in"));
     plugged.update_property(&[gtk::accessible::Property::Label("Plugged in")]);
-    plugged.set_visible(false);
+    plugged.set_visible(is_plugged);
     row.add_suffix(&plugged);
     if disk.incomplete {
         let badge = gtk::Label::new(Some("Partial"));
@@ -659,16 +755,7 @@ fn disk_row(disk: &DiskSummary, info: &RowInfo) -> (adw::ActionRow, RowMarks) {
     }
     row.add_suffix(&verdict_icon(disk.health));
     row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
-    let marks = RowMarks {
-        id: disk.id,
-        uuid: disk.identity.fs_uuid.clone(),
-        external: disk.identity.external,
-        media: disk.identity.media,
-        identity: disk.identity.clone(),
-        plugged,
-        kind,
-    };
-    (row, marks)
+    row
 }
 
 /// A slim bar of used against total capacity: a `GtkLevelBar`, the widget GNOME
@@ -1596,6 +1683,9 @@ fn fill_detail(ctx: &Rc<Disks>, detail: &Detail) {
         None => "Not connected. You can still browse and search what is on it.".to_string(),
     });
 
+    detail
+        .overview
+        .append(&health_group(ctx, detail, &facts, mount.clone()));
     detail.overview.append(&contents_group(&facts));
     if !facts.encrypted.is_empty() {
         detail.overview.append(&encrypted_group(&facts));
@@ -1607,7 +1697,6 @@ fn fill_detail(ctx: &Rc<Disks>, detail: &Detail) {
     detail
         .manage
         .append(&eject_group(ctx, facts.disk.identity.fs_uuid.clone()));
-    detail.manage.append(&health_group(&facts));
     detail.manage.append(&verify_group(&facts));
     detail.manage.append(&entry_group(ctx, &facts));
     detail.drive.append(&drive_group(&facts.disk));
@@ -1888,20 +1977,6 @@ fn actions_group(
         ));
     }
 
-    let uuid = identity.fs_uuid.clone();
-    let (c, u, l, m) = (ctx.clone(), ui.clone(), label.clone(), mount.clone());
-    group.add(&action_row(
-        "Check Health",
-        "Reads the drive's SMART data. Asks for your password.",
-        "Check",
-        move || {
-            let (c, u, l) = (c.clone(), u.clone(), l.clone());
-            with_mount(&c.clone(), m.clone(), uuid.clone(), move |mount| {
-                start_health(&c, u, l, mount)
-            });
-        },
-    ));
-
     let mode_row = adw::ComboRow::new();
     mode_row.set_title("Fingerprinting");
     mode_row.set_subtitle(MODE_SHORT);
@@ -2013,30 +2088,30 @@ fn with_mount(
     fs_uuid: Option<String>,
     f: impl FnOnce(PathBuf) + 'static,
 ) {
+    use winnow_core::MountPlan;
     if let Some(m) = mount {
         return f(m);
     }
     let ctx = ctx.clone();
     glib::spawn_future_local(async move {
-        let found = match fs_uuid {
-            Some(uuid) => gio::spawn_blocking(move || {
-                let fs = list_filesystems()
-                    .into_iter()
-                    .find(|d| d.identity.fs_uuid.as_deref() == Some(uuid.as_str()))?;
-                Some(match fs.mountpoint {
-                    Some(m) => Ok(m),
-                    None => mount_device(&fs.device),
-                })
-            })
-            .await
-            .ok()
-            .flatten(),
-            None => None,
-        };
-        match found {
-            Some(Ok(path)) => f(path),
+        let plan = gio::spawn_blocking(move || {
+            let plan = winnow_core::plan_mount(None, fs_uuid.as_deref(), &list_filesystems());
+            match plan {
+                MountPlan::Mount(device) => Some(mount_device(&device).map(MountPlan::Use)),
+                other => Some(Ok(other)),
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+        match plan {
+            Some(Ok(MountPlan::Use(path))) => f(path),
+            Some(Ok(MountPlan::NotPlugged)) => {
+                (ctx.toast)("This disk is not plugged in. Plug it in and try again.")
+            }
+            Some(Ok(_)) => folder_dialog(&ctx, "Choose the Disk's Folder", f),
             Some(Err(e)) => (ctx.toast)(&format!("Could not mount the disk: {e}")),
-            None => folder_dialog(&ctx, "Choose the Disk's Folder", f),
+            None => (ctx.toast)("Could not look for the disk"),
         }
     });
 }
@@ -2238,9 +2313,38 @@ fn info_row(title: &str, value: &str) -> adw::ActionRow {
     row
 }
 
-fn health_group(facts: &DiskFacts) -> adw::PreferencesGroup {
+fn health_group(
+    ctx: &Rc<Disks>,
+    detail: &Detail,
+    facts: &DiskFacts,
+    mount: Option<PathBuf>,
+) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::new();
     group.set_title("Health");
+    // The check sits right here, at the top of the Overview, not in Manage.
+    let button = gtk::Button::with_label("Check Health");
+    button.set_valign(gtk::Align::Center);
+    button.set_tooltip_text(Some(
+        "Reads the drive's SMART data. Asks for your password.",
+    ));
+    {
+        let ui = ProgressUi {
+            bar: detail.bar.clone(),
+            status: detail.status.clone(),
+        };
+        let (c, label, uuid) = (
+            ctx.clone(),
+            facts.disk.label.clone(),
+            facts.disk.identity.fs_uuid.clone(),
+        );
+        button.connect_clicked(move |_| {
+            let (c, ui, label) = (c.clone(), ui.clone(), label.clone());
+            with_mount(&c.clone(), mount.clone(), uuid.clone(), move |m| {
+                start_health(&c, ui, label, m)
+            });
+        });
+    }
+    group.set_header_suffix(Some(&button));
     let Some(h) = &facts.health else {
         group.add(&info_row(
             "No health check yet",

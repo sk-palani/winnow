@@ -236,6 +236,45 @@ fn parse_udisks_mount(stdout: &str, stderr: &str) -> Option<PathBuf> {
     Some(PathBuf::from(path))
 }
 
+/// What to do to get at a catalogued disk's files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MountPlan {
+    /// It is mounted here already.
+    Use(PathBuf),
+    /// It is plugged in but not mounted: mount this device.
+    Mount(String),
+    /// Its filesystem is known, and it is not plugged in. Asking for a folder
+    /// would be pointless: the user needs to plug it in.
+    NotPlugged,
+    /// Nothing identifies it (no filesystem UUID): let the user point at the folder.
+    Ask,
+}
+
+/// Decide how to reach a disk. `known` is a mount point already known;
+/// `found` is what `list_filesystems` reports now.
+pub fn plan_mount(
+    known: Option<PathBuf>,
+    fs_uuid: Option<&str>,
+    found: &[DetectedFs],
+) -> MountPlan {
+    if let Some(path) = known {
+        return MountPlan::Use(path);
+    }
+    let Some(uuid) = fs_uuid else {
+        return MountPlan::Ask;
+    };
+    match found
+        .iter()
+        .find(|d| d.identity.fs_uuid.as_deref() == Some(uuid))
+    {
+        Some(fs) => match &fs.mountpoint {
+            Some(m) => MountPlan::Use(m.clone()),
+            None => MountPlan::Mount(fs.device.clone()),
+        },
+        None => MountPlan::NotPlugged,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +362,61 @@ mod tests {
             Some(PathBuf::from("/run/media/me/Media"))
         );
         assert_eq!(parse_udisks_mount("", "Not authorized"), None);
+    }
+
+    fn fs(device: &str, uuid: &str, mount: Option<&str>) -> DetectedFs {
+        DetectedFs {
+            device: device.into(),
+            identity: DiskIdentity {
+                fs_uuid: Some(uuid.into()),
+                ..Default::default()
+            },
+            partition_bytes: None,
+            mountpoint: mount.map(PathBuf::from),
+            capacity_bytes: None,
+            used_bytes: None,
+            external: true,
+            transport: None,
+        }
+    }
+
+    #[test]
+    fn plan_uses_a_known_mount_first() {
+        let plan = plan_mount(Some("/mnt/x".into()), Some("U"), &[]);
+        assert_eq!(plan, MountPlan::Use("/mnt/x".into()));
+    }
+
+    #[test]
+    fn plan_finds_mounted_and_unmounted_disks() {
+        let found = [
+            fs("/dev/sdb1", "A", Some("/run/media/a")),
+            fs("/dev/sdc1", "B", None),
+        ];
+        assert_eq!(
+            plan_mount(None, Some("A"), &found),
+            MountPlan::Use("/run/media/a".into())
+        );
+        assert_eq!(
+            plan_mount(None, Some("B"), &found),
+            MountPlan::Mount("/dev/sdc1".into())
+        );
+    }
+
+    #[test]
+    fn plan_never_asks_for_a_folder_when_a_known_disk_is_on_the_shelf() {
+        let found = [fs("/dev/sdb1", "A", Some("/run/media/a"))];
+        assert_eq!(
+            plan_mount(None, Some("SHELVED"), &found),
+            MountPlan::NotPlugged
+        );
+        assert_eq!(
+            plan_mount(None, Some("SHELVED"), &[]),
+            MountPlan::NotPlugged
+        );
+    }
+
+    #[test]
+    fn plan_asks_only_when_the_disk_has_no_identity() {
+        assert_eq!(plan_mount(None, None, &[]), MountPlan::Ask);
     }
 }

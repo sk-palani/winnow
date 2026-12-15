@@ -54,6 +54,10 @@ pub enum ScanWarning {
     Skipped { path: PathBuf, reason: String },
 }
 
+fn one() -> u8 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ScanEvent {
@@ -67,6 +71,12 @@ pub enum ScanEvent {
         total: u64,
         bytes_done: u64,
         eta_secs: Option<u64>,
+        /// Which pass of the stage this is (1-based). Checking contents runs three:
+        /// start of file, end of file, whole file; `done`/`total` restart in each.
+        #[serde(default = "one")]
+        pass: u8,
+        #[serde(default = "one")]
+        passes: u8,
     },
     CurrentFile {
         path: PathBuf,

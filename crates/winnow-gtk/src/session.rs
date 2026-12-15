@@ -10,6 +10,14 @@ use winnow_core::{
 
 use crate::trash::TrashBatch;
 
+/// Groups and photos as they were before a Trash batch (for Undo).
+#[derive(Debug, Default)]
+pub struct UndoGroups {
+    pub groups: Vec<winnow_core::DuplicateGroup>,
+    pub similar: Vec<winnow_core::SimilarGroup>,
+    pub similar_images: Vec<winnow_core::HashedImage>,
+}
+
 #[derive(Debug)]
 pub struct Session {
     pub roots: Vec<ScanRoot>,
@@ -40,6 +48,9 @@ pub struct Session {
     pub active_saved_name: Option<String>,
     pub active_journal: Option<JournalBatch>,
     pub undo: Option<TrashBatch>,
+    /// The groups (and similar photos) the last Trash batch touched, as they were
+    /// before it, so Undo can put the entries back in the results list.
+    pub undo_groups: UndoGroups,
     pub scanning: bool,
     pub paused: bool,
 }
@@ -84,6 +95,7 @@ impl Session {
             active_saved_name: None,
             active_journal: None,
             undo: None,
+            undo_groups: UndoGroups::default(),
             scanning: false,
             paused: false,
         }

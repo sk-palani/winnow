@@ -16,8 +16,8 @@ pub fn paint_ring(
     let h = height as f64;
     let cx = w / 2.0;
     let cy = h / 2.0;
-    let radius = (w.min(h) / 2.0) - 8.0;
-    let track = 9.0;
+    let radius = (w.min(h) / 2.0) - 10.0;
+    let track = 16.0;
 
     // Track — muted so it works in light and dark.
     cr.set_line_width(track);
@@ -45,6 +45,11 @@ pub fn paint_ring(
     let end = start + std::f64::consts::TAU * frac;
     cr.arc(cx, cy, radius, start, end);
     let _ = cr.stroke();
+}
+
+/// "1 file" / "1,923 files".
+pub fn count_label(n: u64, one: &str, many: &str) -> String {
+    format!("{} {}", format_count(n), if n == 1 { one } else { many })
 }
 
 pub fn format_eta(secs: Option<u64>) -> Option<String> {
@@ -119,6 +124,25 @@ pub fn set_step_kind(icon: &gtk::Image, kind: StepKind) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_use_singular_for_one() {
+        assert_eq!(count_label(1, "file", "files"), "1 file");
+        assert_eq!(count_label(1923, "file", "files"), "1,923 files");
+        assert_eq!(count_label(0, "group", "groups"), "0 groups");
+    }
+
+    #[test]
+    fn shortens_the_middle_of_long_paths() {
+        use crate::util::shorten_middle;
+        assert_eq!(shorten_middle("/a/b.txt", 20), "/a/b.txt");
+        let long = format!("/run/media/{}/file.pyc", "x".repeat(300));
+        let short = shorten_middle(&long, 130);
+        assert_eq!(short.chars().count(), 130);
+        assert!(short.starts_with("/run/media/"));
+        assert!(short.ends_with("/file.pyc"));
+        assert!(short.contains('…'));
+    }
 
     #[test]
     fn formats_counts_and_eta() {

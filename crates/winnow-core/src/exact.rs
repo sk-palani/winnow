@@ -53,7 +53,7 @@ pub(crate) fn find_identical(
     // Each pass (start of file, end of file, whole file) counts the files still in
     // play, from zero, so the bar shows how far the current pass is. One counter
     // across all passes reached "all done" after the first.
-    let pass_ctx = |candidates: &[Vec<FileEntry>]| {
+    let pass_ctx = |candidates: &[Vec<FileEntry>], pass: u8| {
         done.store(0, Ordering::Relaxed);
         let total = candidates.iter().map(|g| g.len() as u64).sum::<u64>();
         let _ = events.send_blocking(ScanEvent::Progress {
@@ -61,18 +61,21 @@ pub(crate) fn find_identical(
             total,
             bytes_done: 0,
             eta_secs: None,
+            pass,
+            passes: PASSES,
         });
         total
     };
 
     // Head hash
-    let total = pass_ctx(&candidates);
+    let total = pass_ctx(&candidates, 1);
     let ctx = RefineCtx {
         cancel,
         pause,
         events,
         done: &done,
         total,
+        pass: 1,
         cache: cache.as_ref(),
     };
     candidates = refine_groups(candidates, &ctx, HashKind::Head);
@@ -85,7 +88,8 @@ pub(crate) fn find_identical(
 
     // Tail hash
     let ctx = RefineCtx {
-        total: pass_ctx(&candidates),
+        total: pass_ctx(&candidates, 2),
+        pass: 2,
         ..ctx
     };
     candidates = refine_groups(candidates, &ctx, HashKind::Tail);
@@ -98,7 +102,8 @@ pub(crate) fn find_identical(
 
     // Full hash
     let ctx = RefineCtx {
-        total: pass_ctx(&candidates),
+        total: pass_ctx(&candidates, 3),
+        pass: 3,
         ..ctx
     };
     candidates = refine_full(candidates, &ctx);
@@ -141,8 +146,13 @@ struct RefineCtx<'a> {
     events: &'a async_channel::Sender<ScanEvent>,
     done: &'a Arc<AtomicU64>,
     total: u64,
+    /// 1-based pass number out of `PASSES`, reported with every Progress event.
+    pass: u8,
     cache: Option<&'a Arc<HashCache>>,
 }
+
+/// Start of file, end of file, whole file.
+const PASSES: u8 = 3;
 
 fn refine_groups(
     groups: Vec<Vec<FileEntry>>,
@@ -177,6 +187,8 @@ fn refine_groups(
                         total: ctx.total,
                         bytes_done: 0,
                         eta_secs: None,
+                        pass: ctx.pass,
+                        passes: PASSES,
                     });
                 }
                 (digest, file)
@@ -235,6 +247,8 @@ fn refine_full(groups: Vec<Vec<FileEntry>>, ctx: &RefineCtx<'_>) -> Vec<Vec<File
                         total: ctx.total,
                         bytes_done: 0,
                         eta_secs: None,
+                        pass: ctx.pass,
+                        passes: PASSES,
                     });
                 }
                 (digest, file)

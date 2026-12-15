@@ -49,7 +49,7 @@ mod imp {
         pub folder_list: gtk::ListBox,
         pub excludes_status: gtk::Label,
         pub exclude_entry: gtk::Entry,
-        pub exclude_chips: gtk::Box,
+        pub exclude_chips: gtk::FlowBox,
         pub min_size_spin: gtk::SpinButton,
         pub hidden_switch: adw::SwitchRow,
         pub cross_fs_switch: adw::SwitchRow,
@@ -192,7 +192,7 @@ mod imp {
                 folder_list: gtk::ListBox::new(),
                 excludes_status: gtk::Label::new(None),
                 exclude_entry: gtk::Entry::new(),
-                exclude_chips: gtk::Box::new(gtk::Orientation::Horizontal, 6),
+                exclude_chips: gtk::FlowBox::new(),
                 min_size_spin: gtk::SpinButton::with_range(0.0, 1_000_000_000.0, 1024.0),
                 hidden_switch: adw::SwitchRow::new(),
                 cross_fs_switch: adw::SwitchRow::new(),
@@ -295,8 +295,18 @@ mod imp {
             self.parent_constructed();
             let obj = self.obj();
             obj.set_title(Some("Winnow"));
-            obj.set_default_width(1000);
-            obj.set_default_height(700);
+            match crate::window_state::load() {
+                Some(state) => {
+                    obj.set_default_size(state.width, state.height);
+                    if state.maximized {
+                        obj.maximize();
+                    }
+                }
+                None => {
+                    obj.set_default_width(1000);
+                    obj.set_default_height(700);
+                }
+            }
 
             self.min_size_spin.set_value(1024.0);
             self.hidden_switch.set_title("Include hidden files");
@@ -498,7 +508,14 @@ mod imp {
             obj.refresh_recent();
             obj.add_actions();
             let win = obj.clone();
-            obj.connect_close_request(move |_| {
+            obj.connect_close_request(move |w| {
+                // While maximized, `default_size` still holds the normal size.
+                let (width, height) = w.default_size();
+                crate::window_state::save(crate::window_state::WindowState {
+                    width,
+                    height,
+                    maximized: w.is_maximized(),
+                });
                 win.persist_last_session();
                 glib::Propagation::Proceed
             });
@@ -1002,21 +1019,13 @@ impl WinnowWindow {
         let ex_label = gtk::Label::new(Some("Exclude"));
         ex_label.add_css_class("heading");
         ex_label.set_halign(gtk::Align::Start);
-        for chip in [
-            ".cache",
-            "Trash",
-            "*.part",
-            "__pycache__",
-            "node_modules",
-            ".git",
-        ] {
-            let b = gtk::Button::with_label(chip);
-            b.add_css_class("pill");
-            let win = self.clone();
-            let pattern = chip.to_string();
-            b.connect_clicked(move |_| win.add_exclude(&pattern));
-            imp.exclude_chips.append(&b);
-        }
+        imp.exclude_chips
+            .set_selection_mode(gtk::SelectionMode::None);
+        imp.exclude_chips.set_homogeneous(false);
+        imp.exclude_chips.set_max_children_per_line(20);
+        imp.exclude_chips.set_column_spacing(6);
+        imp.exclude_chips.set_row_spacing(6);
+        self.rebuild_exclude_chips();
         imp.exclude_entry
             .set_placeholder_text(Some("Add pattern and press Enter"));
         imp.excludes_status.add_css_class("dim-label");
@@ -1121,9 +1130,9 @@ impl WinnowWindow {
         // Progress ring with percent in the middle (3-scanning.svg).
         let ring_box = gtk::Overlay::new();
         ring_box.set_halign(gtk::Align::Center);
-        ring_box.set_size_request(120, 120);
-        imp.scan_ring.set_content_width(120);
-        imp.scan_ring.set_content_height(120);
+        ring_box.set_size_request(180, 180);
+        imp.scan_ring.set_content_width(180);
+        imp.scan_ring.set_content_height(180);
         imp.scan_ring.set_hexpand(false);
         imp.scan_ring.set_vexpand(false);
         let win = self.clone();
@@ -1144,6 +1153,13 @@ impl WinnowWindow {
         imp.scan_file.set_wrap(true);
         imp.scan_file.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         imp.scan_file.set_justify(gtk::Justification::Center);
+        // A fixed three-line slot, so paths of different lengths never move the
+        // widgets below. Longer paths lose their middle (see `set_scan_path`).
+        imp.scan_file.set_lines(3);
+        imp.scan_file.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        imp.scan_file.set_valign(gtk::Align::Start);
+        let line_height = imp.scan_file.create_pango_layout(Some("Ag")).pixel_size().1;
+        imp.scan_file.set_height_request(line_height * 3 + 4);
         imp.scan_file_bar.set_show_text(true);
         imp.scan_file_bar.set_visible(false);
 
@@ -1256,7 +1272,13 @@ impl WinnowWindow {
         side.set_margin_end(8);
         imp.results_status.add_css_class("heading");
         imp.results_status.set_halign(gtk::Align::Start);
+        imp.results_status.set_xalign(0.0);
+        imp.results_status.set_wrap(true);
+        imp.results_status.set_margin_start(6);
+        imp.results_status.set_margin_end(6);
+        imp.results_status.set_margin_top(6);
         imp.results_sort.set_halign(gtk::Align::Start);
+        imp.results_sort.set_margin_start(6);
         imp.results_sort.set_tooltip_text(Some("Sort groups"));
         // Virtualised ListView — only visible rows get widgets (SPEC §4; 10k+ groups).
         imp.group_view.set_single_click_activate(false);
@@ -1359,6 +1381,11 @@ impl WinnowWindow {
         clear_across.set_tooltip_text(Some("Clear selection in every group"));
         let win = self.clone();
         clear_across.connect_clicked(move |_| win.clear_all_selections());
+        // Let the label shrink instead of pushing the sidebar wider than its pane.
+        if let Some(label) = select_across.child().and_downcast::<gtk::Label>() {
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        }
+        select_across.set_hexpand(true);
         let across_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         across_row.append(&select_across);
         across_row.append(&clear_across);
@@ -1417,7 +1444,7 @@ impl WinnowWindow {
         detail.append(&bar);
 
         let empty = adw::StatusPage::new();
-        empty.set_icon_name(Some("emblem-ok-symbolic"));
+        empty.set_icon_name(Some("object-select-symbolic"));
         empty.set_title("All cleaned up");
         empty.set_description(Some(
             "No duplicate groups left. Undo from the toast if that was a mistake, go home, or run a new scan.",
@@ -1496,6 +1523,11 @@ impl WinnowWindow {
         side.set_margin_end(8);
         imp.similar_status.add_css_class("heading");
         imp.similar_status.set_halign(gtk::Align::Start);
+        imp.similar_status.set_xalign(0.0);
+        imp.similar_status.set_wrap(true);
+        imp.similar_status.set_margin_start(6);
+        imp.similar_status.set_margin_end(6);
+        imp.similar_status.set_margin_top(6);
         imp.similar_group_list
             .set_selection_mode(gtk::SelectionMode::Single);
         let scroll = gtk::ScrolledWindow::new();
@@ -1514,6 +1546,11 @@ impl WinnowWindow {
         clear_across.add_css_class("flat");
         clear_across.set_tooltip_text(Some("Clear Trash ticks in every group"));
         clear_across.set_action_name(Some("win.clear-all-similar-selections"));
+        // Let the label shrink instead of pushing the sidebar wider than its pane.
+        if let Some(label) = select_across.child().and_downcast::<gtk::Label>() {
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        }
+        select_across.set_hexpand(true);
         let across_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         across_row.append(&select_across);
         across_row.append(&clear_across);
@@ -1583,7 +1620,7 @@ impl WinnowWindow {
         detail.append(&bar);
 
         let empty = adw::StatusPage::new();
-        empty.set_icon_name(Some("emblem-ok-symbolic"));
+        empty.set_icon_name(Some("object-select-symbolic"));
         empty.set_title("All cleaned up");
         empty.set_description(Some(
             "No similar photo groups left. Undo from the toast if that was a mistake, loosen Similarity above to find more, go home, or run a new scan.",
@@ -1786,15 +1823,35 @@ impl WinnowWindow {
         self.apply_mode_to_setup_widgets(saved.mode, saved.similar_threshold);
         self.refresh_excludes_status();
         self.refresh_folder_list();
-        imp.nav.push_by_tag("setup");
+        self.show_setup_page();
         self.persist_last_session();
         // No toast — it covered Start Scan at the bottom of the page.
     }
 
+    /// Setup stays in the page stack below Results, so pushing it again does nothing:
+    /// go back to it when it is already there.
+    fn show_setup_page(&self) {
+        let nav = &self.imp().nav;
+        // `find_page` only knows registered pages, so look at the real stack.
+        let stack = nav.navigation_stack();
+        let in_stack = (0..stack.n_items()).any(|i| {
+            stack
+                .item(i)
+                .and_downcast::<adw::NavigationPage>()
+                .is_some_and(|p| p.tag().as_deref() == Some("setup"))
+        });
+        if in_stack {
+            if nav.visible_page_tag().as_deref() != Some("setup") {
+                nav.pop_to_tag("setup");
+            }
+            return;
+        }
+        nav.push_by_tag("setup");
+    }
+
     /// Setup keeps the folders and options already loaded (last run, or a saved session).
     fn open_setup(&self) {
-        let imp = self.imp();
-        imp.nav.push_by_tag("setup");
+        self.show_setup_page();
         self.refresh_folder_list();
         self.refresh_excludes_status();
     }
@@ -2012,7 +2069,68 @@ impl WinnowWindow {
         }
     }
 
+    /// One chip per suggestion (a toggle: click to add, click again to remove) and one
+    /// per custom pattern (with a ✕ to remove it).
+    fn rebuild_exclude_chips(&self) {
+        const SUGGESTED: [&str; 6] = [
+            ".cache",
+            "Trash",
+            "*.part",
+            "__pycache__",
+            "node_modules",
+            ".git",
+        ];
+        let imp = self.imp();
+        while let Some(child) = imp.exclude_chips.child_at_index(0) {
+            imp.exclude_chips.remove(&child);
+        }
+        let active = imp.session.borrow().excludes.clone();
+        let chip = |pattern: &str, custom: bool| {
+            let on = active.iter().any(|p| p == pattern);
+            let button = gtk::Button::new();
+            button.add_css_class("pill");
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            row.append(&gtk::Label::new(Some(pattern)));
+            if custom {
+                row.append(&gtk::Image::from_icon_name("window-close-symbolic"));
+                button.set_tooltip_text(Some("Stop excluding this pattern"));
+            } else if on {
+                row.append(&gtk::Image::from_icon_name("object-select-symbolic"));
+                button.set_tooltip_text(Some("Excluded: click to stop excluding"));
+            } else {
+                button.set_tooltip_text(Some("Click to exclude"));
+            }
+            button.set_child(Some(&row));
+            let win = self.clone();
+            let pattern = pattern.to_string();
+            button.connect_clicked(move |_| {
+                if on {
+                    win.remove_exclude(&pattern);
+                } else {
+                    win.add_exclude(&pattern);
+                }
+            });
+            button
+        };
+        for pattern in SUGGESTED {
+            imp.exclude_chips.append(&chip(pattern, false));
+        }
+        for pattern in active.iter().filter(|p| !SUGGESTED.contains(&p.as_str())) {
+            imp.exclude_chips.append(&chip(pattern, true));
+        }
+    }
+
+    fn remove_exclude(&self, pattern: &str) {
+        let imp = self.imp();
+        imp.exclude_patterns.borrow_mut().retain(|p| p != pattern);
+        imp.session.borrow_mut().excludes.retain(|p| p != pattern);
+        self.refresh_excludes_status();
+        self.persist_last_session();
+        self.toast(&format!("No longer excluding {pattern}"));
+    }
+
     fn refresh_excludes_status(&self) {
+        self.rebuild_exclude_chips();
         let excludes = self.imp().session.borrow().excludes.clone();
         let label = if excludes.is_empty() {
             "No exclude patterns yet".into()
@@ -2407,7 +2525,7 @@ impl WinnowWindow {
                 ));
                 self.set_similar_step_state(1, done, total);
                 let display = crate::paths::prefer_host_path(&path);
-                imp.scan_file.set_text(&display.display().to_string());
+                self.set_scan_path(&display);
             }
             crate::similar_scan::SimilarScanEvent::Finished {
                 groups,
@@ -2441,6 +2559,9 @@ impl WinnowWindow {
                     }
                 }
                 self.set_scan_ring(1.0);
+                // Nothing left to review "so far": the scan is complete.
+                imp.review_btn.set_sensitive(false);
+                self.set_scan_path(std::path::Path::new(""));
                 imp.scan_status.set_text("Done");
                 imp.scan_subtitle.set_text("Step 3 of 3");
                 self.set_similar_step_state(2, n as u64, n as u64);
@@ -2490,6 +2611,8 @@ impl WinnowWindow {
                 done,
                 total,
                 eta_secs,
+                pass,
+                passes,
                 ..
             } => {
                 {
@@ -2503,8 +2626,12 @@ impl WinnowWindow {
                 } else {
                     (done as f64 / total as f64).clamp(0.0, 1.0)
                 };
+                // A stage can run several passes (each counts from zero), so the ring
+                // moves through them in turn instead of restarting.
+                let passes = f64::from(passes.max(1));
+                let within = (f64::from(pass.max(1) - 1) + frac) / passes;
                 let base = (stage.index().saturating_sub(1) as f64) / Stage::total() as f64;
-                self.set_scan_ring(base + frac / Stage::total() as f64);
+                self.set_scan_ring(base + within / Stage::total() as f64);
                 let mut subtitle = format!("Step {} of {}", stage.index(), Stage::total());
                 if let Some(eta) = crate::scan_progress::format_eta(eta_secs) {
                     subtitle.push_str(" · ");
@@ -2516,14 +2643,14 @@ impl WinnowWindow {
             ScanEvent::CurrentFile { path } => {
                 let display = crate::paths::prefer_host_path(&path);
                 imp.scan_file_bar.set_visible(false);
-                imp.scan_file.set_text(&display.display().to_string());
+                self.set_scan_path(&display);
                 imp.session.borrow_mut().current_file = Some(display);
             }
             ScanEvent::Reading { path, done, total } => {
                 // The whole-scan bar above counts files; this one is the big file
                 // being read right now.
                 let display = crate::paths::prefer_host_path(&path);
-                imp.scan_file.set_text(&display.display().to_string());
+                self.set_scan_path(&display);
                 imp.scan_file_bar
                     .set_fraction((done as f64 / total.max(1) as f64).clamp(0.0, 1.0));
                 imp.scan_file_bar.set_text(Some(&format!(
@@ -2614,6 +2741,15 @@ impl WinnowWindow {
         }
     }
 
+    /// Shows the file being scanned in the fixed-size path slot: long paths keep
+    /// their start (the disk) and end (the file name); the full path is the tooltip.
+    fn set_scan_path(&self, path: &std::path::Path) {
+        let label = &self.imp().scan_file;
+        let full = path.display().to_string();
+        label.set_text(&crate::util::shorten_middle(&full, 130));
+        label.set_tooltip_text(if full.is_empty() { None } else { Some(&full) });
+    }
+
     fn reset_scan_progress_ui(&self, mode: ScanMode) {
         let imp = self.imp();
         imp.scan_warnings.borrow_mut().clear();
@@ -2622,7 +2758,7 @@ impl WinnowWindow {
         imp.scan_warning_btn.set_visible(false);
         imp.review_btn.set_sensitive(false);
         imp.results_header_btn.set_sensitive(false);
-        imp.scan_file.set_text("");
+        self.set_scan_path(std::path::Path::new(""));
         imp.scan_stat_dupes.set_text("0");
         imp.scan_stat_groups.set_text("0");
         imp.scan_stat_reclaim.set_text("0 B");
@@ -2701,14 +2837,14 @@ impl WinnowWindow {
             let text = match (*s, kind, done, total) {
                 (Stage::FindingFiles, StepKind::Done, _, _) => {
                     let n = imp.scan_files_found.get().max(total.unwrap_or(0));
-                    format!("{} files", crate::scan_progress::format_count(n))
+                    crate::scan_progress::count_label(n, "file", "files")
                 }
                 (Stage::FindingFiles, StepKind::Active, Some(d), _) => {
-                    format!("{} files", crate::scan_progress::format_count(d))
+                    crate::scan_progress::count_label(d, "file", "files")
                 }
                 (Stage::ComparingSizes, StepKind::Done, _, _) => {
                     let n = imp.scan_candidates.get().max(total.unwrap_or(0));
-                    format!("{} possible matches", crate::scan_progress::format_count(n))
+                    crate::scan_progress::count_label(n, "possible match", "possible matches")
                 }
                 (Stage::ComparingSizes, StepKind::Active, Some(d), Some(t)) => {
                     format!(
@@ -2730,7 +2866,7 @@ impl WinnowWindow {
                     if n == 0 {
                         "Working…".into()
                     } else {
-                        format!("{} groups", crate::scan_progress::format_count(n as u64))
+                        crate::scan_progress::count_label(n as u64, "group", "groups")
                     }
                 }
                 (_, StepKind::Todo, _, _) => "Waiting".into(),
@@ -3463,11 +3599,21 @@ impl WinnowWindow {
                 size: item.size,
             })
             .collect();
+        let is_removed = |p: &std::path::Path| {
+            removed.contains(p) || removed.contains(&crate::paths::prefer_host_path(p))
+        };
+        let touched: Vec<_> = session
+            .groups
+            .iter()
+            .filter(|g| g.files.iter().any(|m| is_removed(&m.file.path)))
+            .cloned()
+            .collect();
+        session.undo_groups = crate::session::UndoGroups {
+            groups: touched,
+            ..Default::default()
+        };
         for group in &mut session.groups {
-            group.files.retain(|m| {
-                !removed.contains(&m.file.path)
-                    && !removed.contains(&crate::paths::prefer_host_path(&m.file.path))
-            });
+            group.files.retain(|m| !is_removed(&m.file.path));
         }
         session.groups.retain(|g| g.files.len() > 1);
         if let Some(mut j) = session.active_journal.take() {
@@ -3486,18 +3632,95 @@ impl WinnowWindow {
     }
 
     fn undo_last_trash(&self) {
-        let batch = self.imp().session.borrow_mut().undo.take();
+        let (batch, snapshot) = {
+            let mut session = self.imp().session.borrow_mut();
+            (
+                session.undo.take(),
+                std::mem::take(&mut session.undo_groups),
+            )
+        };
         let Some(batch) = batch else {
             self.toast("Nothing to undo");
             return;
         };
         match trash::undo_trash(&batch) {
-            Ok(n) => self.toast(&format!(
-                "Restored {n} file{}. Run a new scan to refresh groups.",
-                if n == 1 { "" } else { "s" }
-            )),
+            Ok(n) => {
+                self.restore_groups(snapshot);
+                self.toast(&format!(
+                    "Restored {n} file{}",
+                    if n == 1 { "" } else { "s" }
+                ));
+            }
             Err(e) => self.toast(&e.message),
         }
+    }
+
+    /// Puts the groups a Trash batch emptied or shrank back into the results.
+    fn restore_groups(&self, snapshot: crate::session::UndoGroups) {
+        let imp = self.imp();
+        let mut session = imp.session.borrow_mut();
+        let similar_mode = !snapshot.similar.is_empty();
+        for old in snapshot.groups {
+            match session.groups.iter_mut().find(|g| g.id == old.id) {
+                Some(group) => {
+                    for member in old.files {
+                        if !group.files.iter().any(|m| m.file.path == member.file.path) {
+                            group.files.push(winnow_core::GroupMember {
+                                selected: false,
+                                ..member
+                            });
+                        }
+                    }
+                    group.files.sort_by(|a, b| a.file.path.cmp(&b.file.path));
+                    let size = group.files.first().map(|m| m.file.size).unwrap_or(0);
+                    group.reclaimable_bytes =
+                        size.saturating_mul(group.files.len().saturating_sub(1) as u64);
+                }
+                None => {
+                    let mut group = old;
+                    for m in &mut group.files {
+                        m.selected = false;
+                    }
+                    session.groups.push(group);
+                }
+            }
+        }
+        session.similar_images.extend(snapshot.similar_images);
+        for old in snapshot.similar {
+            match session.similar_groups.iter_mut().find(|g| g.id == old.id) {
+                Some(group) => {
+                    for member in old.members {
+                        if !group
+                            .members
+                            .iter()
+                            .any(|m| m.image.path == member.image.path)
+                        {
+                            group.members.push(winnow_core::SimilarMember {
+                                selected: false,
+                                ..member
+                            });
+                        }
+                    }
+                    group.reclaimable_bytes =
+                        group.members.iter().skip(1).map(|m| m.image.size).sum();
+                }
+                None => {
+                    let mut group = old;
+                    for m in &mut group.members {
+                        m.selected = false;
+                    }
+                    session.similar_groups.push(group);
+                }
+            }
+        }
+        drop(session);
+        if similar_mode {
+            self.refresh_similar_results();
+        } else {
+            // Back into the order the list is sorted by (keeps the open group open).
+            self.apply_group_sort();
+        }
+        imp.results_detail_stack.set_visible_child_name("active");
     }
 
     fn confirm_hard_links(&self) {
@@ -5060,6 +5283,28 @@ impl WinnowWindow {
             .iter()
             .filter_map(|p| p.file_name().map(|n| n.to_os_string()))
             .collect();
+        {
+            let gone = |p: &std::path::Path| {
+                removed.contains(p) || removed.contains(&crate::paths::prefer_host_path(p))
+            };
+            let similar: Vec<_> = session
+                .similar_groups
+                .iter()
+                .filter(|g| g.members.iter().any(|m| gone(&m.image.path)))
+                .cloned()
+                .collect();
+            let similar_images: Vec<_> = session
+                .similar_images
+                .iter()
+                .filter(|h| gone(&h.path))
+                .cloned()
+                .collect();
+            session.undo_groups = crate::session::UndoGroups {
+                similar,
+                similar_images,
+                ..Default::default()
+            };
+        }
         for group in &mut session.similar_groups {
             group.members.retain(|m| {
                 if removed.contains(&m.image.path)

@@ -36,6 +36,21 @@ pub fn shorten_path(path: &Path, max: usize) -> String {
     format!("…{}", s.chars().skip(len - keep).collect::<String>())
 }
 
+/// A string cut to at most `max` characters by dropping its middle, so the start
+/// and the end (the file name) both stay visible.
+pub fn shorten_middle(s: &str, max: usize) -> String {
+    let len = s.chars().count();
+    if len <= max || max < 3 {
+        return s.to_string();
+    }
+    let keep = max - 1;
+    let tail = keep * 2 / 3;
+    let head = keep - tail;
+    let start: String = s.chars().take(head).collect();
+    let end: String = s.chars().skip(len - tail).collect();
+    format!("{start}…{end}")
+}
+
 /// GIcon for a path using the content-type / file info icon theme.
 pub fn icon_for_path(path: &Path) -> gio::Icon {
     let file = gio::File::for_path(path);

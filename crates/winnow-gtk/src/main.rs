@@ -15,6 +15,7 @@ mod thumbnails;
 mod trash;
 mod util;
 mod window;
+mod window_state;
 
 use anyhow::Result;
 use application::WinnowApplication;
