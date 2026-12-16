@@ -1,0 +1,89 @@
+name: Release
+
+# Builds a single-file Flatpak bundle that anyone can install with
+#   flatpak install Winnow-<version>.flatpak
+#
+# - Push a tag such as v0.2.0: builds the bundle and creates a DRAFT release
+#   with the file attached. Check it, then press Publish on GitHub.
+# - Run it by hand (Actions tab, "Run workflow"): builds the same bundle and
+#   keeps it as a build artifact for 14 days. Nothing is published.
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  APP_ID: io.github.sk_palani.Winnow
+  MANIFEST: build-aux/io.github.sk_palani.Winnow.json
+
+jobs:
+  bundle:
+    name: Flatpak bundle
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # to create the draft release
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Work out the version
+        id: version
+        run: |
+          crate=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          meson_v=$(sed -n "s/^  version: '\(.*\)',/\1/p" meson.build | head -n1)
+          meta_v=$(sed -n 's/.*<release version="\([^"]*\)".*/\1/p' \
+            data/io.github.sk_palani.Winnow.metainfo.xml.in | head -n1)
+          echo "Cargo.toml: $crate, meson.build: $meson_v, metainfo: $meta_v"
+          if [ "$crate" != "$meson_v" ] || [ "$crate" != "$meta_v" ]; then
+            echo "::error::The version differs between Cargo.toml, meson.build and the metainfo release list"
+            exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v$crate" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match the app version v$crate"
+            exit 1
+          fi
+          echo "version=$crate" >> "$GITHUB_OUTPUT"
+
+      - name: Install Flatpak tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          # Ubuntu 24.04 blocks the user namespaces that flatpak-builder needs.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          flatpak remote-add --user --if-not-exists flathub \
+            https://dl.flathub.org/repo/flathub.flatpakrepo
+
+      - name: Build
+        run: |
+          flatpak-builder --user --force-clean --disable-rofiles-fuse \
+            --install-deps-from=flathub --repo=repo builddir "$MANIFEST"
+
+      - name: Make the bundle
+        run: |
+          flatpak build-bundle \
+            --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+            repo "Winnow-${{ steps.version.outputs.version }}.flatpak" "$APP_ID"
+          ls -lh Winnow-*.flatpak
+          sha256sum Winnow-*.flatpak | tee SHA256SUMS
+
+      - name: Keep as a build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Winnow-${{ steps.version.outputs.version }}-flatpak
+          path: |
+            Winnow-*.flatpak
+            SHA256SUMS
+          retention-days: 14
+
+      - name: Create a draft release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --draft --title "Winnow ${{ steps.version.outputs.version }}" \
+            --generate-notes \
+            Winnow-*.flatpak SHA256SUMS
