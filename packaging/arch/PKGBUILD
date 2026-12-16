@@ -1,0 +1,52 @@
+# Maintainer: sk-palani
+#
+# Build from a release tag:   makepkg -si
+# For the AUR, run `updpkgsums` once the tag exists to fill in the checksum.
+
+pkgname=winnow
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Find duplicate files and similar photos, and keep an offline catalog of your loose disks'
+arch=('x86_64' 'aarch64')
+url='https://github.com/sk-palani/winnow'
+license=('GPL-3.0-or-later')
+depends=('glib2' 'gtk4' 'libadwaita' 'libsecret')
+makedepends=('cargo' 'meson')
+# Winnow works without these and says which feature a missing one turns off.
+optdepends=(
+  'smartmontools: disk health checks'
+  'udisks2: mount shelved disks without asking for a folder'
+  'polkit: scan folders only an administrator can read'
+  'gocryptfs: unlock gocryptfs folders'
+  'encfs: unlock EncFS folders'
+  'cryfs: unlock CryFS folders'
+)
+# Arch's default LTO flags break linking the bundled SQLite from Rust.
+options=(!lto)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP') # replace with the real sum: updpkgsums
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export CARGO_HOME="$srcdir/cargo-home"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export CARGO_HOME="$srcdir/cargo-home"
+  # The full build for a desktop: with the administrator scan (-Dadmin_scan).
+  arch-meson "$srcdir/build" . -Dadmin_scan=enabled -Doffline=true
+  meson compile -C "$srcdir/build"
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export CARGO_HOME="$srcdir/cargo-home"
+  cargo test --workspace --locked --offline
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  meson install -C "$srcdir/build" --destdir "$pkgdir"
+}

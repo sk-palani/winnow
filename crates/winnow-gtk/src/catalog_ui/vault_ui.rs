@@ -195,7 +195,7 @@ impl VaultRow {
                     return open(&mount_dir, &self.toast);
                 }
                 Ok(Err(VaultError::NotInstalled(t))) => {
-                    return (self.toast)(&format!("{t} is not installed"));
+                    return (self.toast)(&not_installed(t));
                 }
                 Ok(Err(e)) => note = Some(format!("The saved password didn't work: {e}")),
                 Err(_) => return,
@@ -232,9 +232,7 @@ impl VaultRow {
                     return open(&mount_dir, &self.toast);
                 }
                 Ok(Err(VaultError::NotInstalled(t))) => {
-                    return (self.toast)(&format!(
-                        "{t} is not installed. Install it to unlock this folder"
-                    ));
+                    return (self.toast)(&not_installed(t));
                 }
                 Ok(Err(e)) => note = Some(e.to_string()),
                 Err(_) => return,
@@ -297,5 +295,15 @@ fn open(dir: &std::path::Path, toast: &Toast) {
     let uri = gio::File::for_path(dir).uri();
     if let Err(e) = gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>) {
         toast(&format!("Could not open Files: {e}"));
+    }
+}
+
+/// Why a vault tool cannot run. In the Flatpak sandbox installing it on the
+/// host would not help: nothing can be mounted from inside it.
+fn not_installed(tool: &str) -> String {
+    if winnow_core::in_flatpak() {
+        "Unlocking encrypted folders is not available in the Flatpak version".to_string()
+    } else {
+        format!("{tool} is not installed. Preferences lists how to install it")
     }
 }

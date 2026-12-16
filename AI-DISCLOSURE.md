@@ -178,6 +178,9 @@ Extent scale: **Generated** = written mostly by AI · **Assisted** = human-writt
 | 2026-12-16 | M9 | `data/io.github.sk_palani.Winnow.metainfo.xml.in`, `data/io.github.sk_palani.Winnow.desktop.in` | Flathub readiness item 2: shorter summary, fuller description, real release notes, vcs-browser URL; desktop keywords and categories fixed. GSettings schema deliberately left in place | Generated | ☐ |
 | 2026-12-16 | M9 | `.github/workflows/release.yml` | Release workflow: tag-triggered Flatpak bundle with a draft GitHub release, manual run keeps the bundle as an artifact; checks that the versions agree. Uses the existing manifest unchanged | Generated | ☐ |
 | 2026-12-16 | M9 | `.github/workflows/ci.yml` | Fixed invalid YAML that I introduced (a colon in a step name) so CI runs again | Generated | ☐ |
+| 2026-12-16 | M9 | `crates/winnow-core/src/detect.rs`, `catalog.rs`, `lib.rs`, `crates/winnow-gtk/src/volumes.rs`, `application.rs`, `main.rs`, `catalog_ui.rs` | Flatpak: list disks from GIO's volume monitor because `lsblk` returns no UUID, label or type in the sandbox; disk identity and mount lookups use the same list; tests added | Generated | ☐ |
+| 2026-12-16 | M9 | `packaging/arch/PKGBUILD` | Arch package recipe (builds from a release tag with the administrator scan on, `!lto` for the bundled SQLite); test-built with makepkg from a local archive | Generated | ☐ |
+| 2026-12-16 | M9 | `crates/winnow-core/src/tools.rs`, `lib.rs`, `crates/winnow-gtk/src/preferences_ui.rs`, `catalog_ui/vault_ui.rs` | Preferences: Optional Tools section (installed or missing, copyable install command per distribution; nothing is installed by the app); vault error says when the sandbox is the reason | Generated | ☐ |
 
 ## Summary for the Flathub PR (fill in before submitting)
 > Approximate share of AI-generated code: __%. Affected areas: __. Everything was reviewed and tested by the maintainer. The manifest and this submission were written by hand.

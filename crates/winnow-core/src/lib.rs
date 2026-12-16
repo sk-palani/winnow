@@ -23,6 +23,7 @@ pub mod scan;
 pub mod selection;
 pub mod sessions;
 pub mod similar;
+pub mod tools;
 pub mod transfer;
 pub mod vault;
 pub mod verify;
@@ -45,7 +46,10 @@ pub use catalog_scan::{
     RunState, ScanIssue, ScanPlan, ScanProgress, ScanReport, TypeStat, WalkProgress,
 };
 pub use config::{ExcludeError, ExcludeSet, FolderRole, ScanConfig, ScanRoot};
-pub use detect::{in_flatpak, list_filesystems, mount_device, plan_mount, DetectedFs, MountPlan};
+pub use detect::{
+    in_flatpak, list_filesystems, mount_device, plan_mount, set_sandbox_volumes, DetectedFs,
+    MountPlan,
+};
 pub use events::{ScanEvent, ScanWarning, Stage};
 pub use health::{detect_drive_device, remembered_type, HealthError, HealthReport, Verdict};
 pub use image_hash::{
@@ -68,6 +72,7 @@ pub use similar::{
     set_similar_selected, set_similar_selected_at, SimilarGroup, SimilarMember,
     SimilarSelectionError,
 };
+pub use tools::{detect_package_manager, install_command, PackageManager, Tool, TOOLS};
 pub use transfer::{
     ExportLevel, ExportRequest, ExportSummary, ImportChoice, ImportPreview, ImportReport,
     TransferError,

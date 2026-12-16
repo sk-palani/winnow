@@ -1791,9 +1791,14 @@ pub fn detect_identity(path: &Path) -> DiskIdentity {
     };
     let dev = meta.dev();
     let (major, minor) = (dev_major(dev), dev_minor(dev));
-    let mut identity = match lsblk_json() {
-        Some(json) => parse_lsblk(&json, major, minor),
-        None => DiskIdentity::default(),
+    let mut identity = if crate::detect::in_flatpak() {
+        // `lsblk` cannot read UUIDs or labels in the sandbox.
+        crate::detect::sandbox_identity(path).unwrap_or_default()
+    } else {
+        match lsblk_json() {
+            Some(json) => parse_lsblk(&json, major, minor),
+            None => DiskIdentity::default(),
+        }
     };
     // A phone mounted over MTP has no block device behind it.
     if identity.media.is_none() {
@@ -1863,6 +1868,9 @@ pub fn suggest_label(identity: &DiskIdentity, partition_fallback: Option<&str>) 
 
 /// Where a disk with this filesystem UUID is mounted right now, if anywhere.
 pub fn find_mount(fs_uuid: &str) -> Option<PathBuf> {
+    if crate::detect::in_flatpak() {
+        return crate::detect::sandbox_mount(fs_uuid);
+    }
     let output = Command::new("lsblk")
         .args(["-J", "-l", "-o", "UUID,MOUNTPOINTS"])
         .output()

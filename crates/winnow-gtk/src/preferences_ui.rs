@@ -188,7 +188,93 @@ pub fn show(parent: &gtk::Window, toast: Rc<dyn Fn(&str)>) {
         disks.add(&admin);
     }
     page.add(&disks);
+    page.add(&tools_group(parent, state.toast.clone()));
 
     dialog.add(&page);
     dialog.present(Some(parent));
+}
+
+/// Optional helper programs: which are installed, and the command to copy to
+/// install the rest. Winnow installs nothing itself.
+fn tools_group(parent: &gtk::Window, toast: Rc<dyn Fn(&str)>) -> adw::PreferencesGroup {
+    let group = adw::PreferencesGroup::new();
+    group.set_title("Optional Tools");
+    if winnow_core::in_flatpak() {
+        group.set_description(Some(
+            "Disk health checks, the administrator scan and unlocking encrypted folders need \
+             programs the Flatpak sandbox cannot run. Install Winnow from your distribution's \
+             package or from source to use them.",
+        ));
+        return group;
+    }
+    let pm = winnow_core::detect_package_manager();
+    let missing: Vec<winnow_core::Tool> = winnow_core::TOOLS
+        .iter()
+        .filter(|t| !t.is_installed())
+        .copied()
+        .collect();
+    group.set_description(Some(match (missing.is_empty(), pm) {
+        (true, _) => "Everything Winnow can use is installed.",
+        (false, Some(_)) => {
+            "Winnow works without these and tells you what a missing one turns off. \
+             Copy a command and run it in a terminal."
+        }
+        (false, None) => {
+            "Winnow works without these. It could not tell which package manager you use; \
+             look for the packages in your software centre."
+        }
+    }));
+
+    // Copy a command to the clipboard and say so.
+    let copy = {
+        let widget = parent.clone();
+        move |command: String, toast: &Rc<dyn Fn(&str)>| {
+            widget.clipboard().set_text(&command);
+            toast("Command copied. Paste it in a terminal");
+        }
+    };
+
+    if let (false, Some(pm)) = (missing.is_empty(), pm) {
+        let all = gtk::Button::with_label("Copy Command for All Missing");
+        all.add_css_class("flat");
+        all.set_valign(gtk::Align::Center);
+        let (command, toast, copy) = (
+            winnow_core::install_command(&missing, pm),
+            toast.clone(),
+            copy.clone(),
+        );
+        all.connect_clicked(move |_| copy(command.clone(), &toast));
+        group.set_header_suffix(Some(&all));
+    }
+    for tool in winnow_core::TOOLS {
+        let row = adw::ActionRow::new();
+        row.set_title(&glib::markup_escape_text(tool.name));
+        row.set_subtitle(&glib::markup_escape_text(tool.used_for));
+        let state = gtk::Label::new(Some(if tool.is_installed() {
+            "Installed"
+        } else {
+            "Missing"
+        }));
+        state.add_css_class("dim-label");
+        row.add_suffix(&state);
+        if let (false, Some(pm)) = (tool.is_installed(), pm) {
+            let button = gtk::Button::from_icon_name("edit-copy-symbolic");
+            button.add_css_class("flat");
+            button.set_valign(gtk::Align::Center);
+            button.set_tooltip_text(Some("Copy the install command"));
+            button.update_property(&[gtk::accessible::Property::Label(&format!(
+                "Copy the command to install {}",
+                tool.name
+            ))]);
+            let (command, toast, copy) = (
+                winnow_core::install_command(&[*tool], pm),
+                toast.clone(),
+                copy.clone(),
+            );
+            button.connect_clicked(move |_| copy(command.clone(), &toast));
+            row.add_suffix(&button);
+        }
+        group.add(&row);
+    }
+    group
 }

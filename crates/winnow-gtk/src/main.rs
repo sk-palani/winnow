@@ -16,6 +16,7 @@ mod thumbnails;
 mod transfer_ui;
 mod trash;
 mod util;
+mod volumes;
 mod window;
 mod window_state;
 

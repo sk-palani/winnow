@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -68,6 +69,12 @@ const SYSTEM_MOUNTS: &[&str] = &["/", "/boot", "/efi", "/usr", "/var", "/nix", "
 /// system's own volumes (`/`, `/boot`, `/home`, swap) are left out.
 /// Returns an empty list if `lsblk` is missing or fails.
 pub fn list_filesystems() -> Vec<DetectedFs> {
+    if in_flatpak() {
+        // `lsblk` cannot read file system details in the sandbox; the app
+        // hands over what the desktop's volume service reports instead.
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        return sandbox_filesystems(&mountinfo, sandbox_volumes());
+    }
     let Ok(out) = Command::new("lsblk")
         .args([
             "-J",
@@ -210,6 +217,105 @@ fn in_flatpak_at(marker: &Path) -> bool {
     marker.exists()
 }
 
+/// Disks as the desktop's volume service (GIO) reports them. Inside the Flatpak
+/// sandbox `lsblk` cannot read UUIDs, labels or file system types, so the
+/// interface fills this in (see `set_sandbox_volumes`) and the lookups below
+/// read it. It stays empty outside the sandbox.
+static SANDBOX_VOLUMES: Mutex<Vec<DetectedFs>> = Mutex::new(Vec::new());
+
+/// Replace the sandbox's disk list. Disks of the running system are dropped,
+/// as the `lsblk` path does.
+pub fn set_sandbox_volumes(mut volumes: Vec<DetectedFs>) {
+    volumes.retain(|v| {
+        !v.mountpoint.as_ref().is_some_and(|m| {
+            SYSTEM_MOUNTS.iter().any(|s| m == Path::new(s)) || m.starts_with("/boot")
+        })
+    });
+    *SANDBOX_VOLUMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = volumes;
+}
+
+fn sandbox_volumes() -> Vec<DetectedFs> {
+    SANDBOX_VOLUMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Complete a sandbox disk list with what only the file system itself can
+/// tell: capacity and use, and the type from the mount table.
+fn sandbox_filesystems(mountinfo: &str, mut volumes: Vec<DetectedFs>) -> Vec<DetectedFs> {
+    for v in &mut volumes {
+        let Some(mount) = v.mountpoint.clone() else {
+            continue;
+        };
+        if let Some((cap, used, _free)) = crate::catalog_scan::fs_usage(&mount) {
+            v.capacity_bytes = Some(cap);
+            v.used_bytes = Some(used);
+            v.partition_bytes = v.partition_bytes.or(Some(cap));
+            v.identity.size_bytes = v.identity.size_bytes.or(Some(cap));
+        }
+        if v.identity.fs_type.is_none() {
+            v.identity.fs_type = mount_fs_type(mountinfo, &mount);
+        }
+    }
+    volumes.sort_by(|a, b| {
+        b.external
+            .cmp(&a.external)
+            .then_with(|| a.display_name().cmp(&b.display_name()))
+    });
+    volumes
+}
+
+/// File system type of the mount at `mount`, from `/proc/self/mountinfo` text.
+fn mount_fs_type(mountinfo: &str, mount: &Path) -> Option<String> {
+    mountinfo.lines().find_map(|line| {
+        let (head, tail) = line.split_once(" - ")?;
+        let point = head.split(' ').nth(4)?;
+        (Path::new(&unescape_mount(point)) == mount)
+            .then(|| tail.split(' ').next().map(str::to_string))
+            .flatten()
+    })
+}
+
+/// The mount table writes spaces and a few other bytes as octal escapes.
+fn unescape_mount(s: &str) -> String {
+    s.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+/// Identity of the disk that holds `path`, from the sandbox disk list: the
+/// disk with the deepest mount point above it.
+pub(crate) fn sandbox_identity(path: &Path) -> Option<DiskIdentity> {
+    identity_for_path(&sandbox_volumes(), path)
+}
+
+fn identity_for_path(volumes: &[DetectedFs], path: &Path) -> Option<DiskIdentity> {
+    volumes
+        .iter()
+        .filter_map(|v| {
+            let m = v.mountpoint.as_ref()?;
+            path.starts_with(m).then(|| (m.components().count(), v))
+        })
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, v)| {
+            let mut id = v.identity.clone();
+            id.external = Some(v.external);
+            id
+        })
+}
+
+/// Where the disk with this UUID is mounted, from the sandbox disk list.
+pub(crate) fn sandbox_mount(fs_uuid: &str) -> Option<PathBuf> {
+    sandbox_volumes()
+        .into_iter()
+        .find(|v| v.identity.fs_uuid.as_deref() == Some(fs_uuid))
+        .and_then(|v| v.mountpoint)
+}
+
 /// Mount a detected filesystem through udisks (no password for removable
 /// drives) and return where it landed. Already-mounted is success.
 pub fn mount_device(device: &str) -> Result<PathBuf, String> {
@@ -289,6 +395,7 @@ pub fn plan_mount(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::MediaKind;
 
     const LSBLK: &str = r#"{"blockdevices":[
       {"name":"sda","path":"/dev/sda","type":"disk","uuid":null,"label":null,"fstype":null,
@@ -357,6 +464,66 @@ mod tests {
         let internal = &found[2];
         assert!(!internal.external);
         assert_eq!(internal.transport.as_deref(), Some("sata"));
+    }
+
+    fn sandbox_disk(uuid: &str, mount: Option<&str>, external: bool) -> DetectedFs {
+        let mut d = fs("/dev/sdx1", uuid, mount);
+        d.external = external;
+        d.identity.media = Some(if external {
+            MediaKind::External
+        } else {
+            MediaKind::Internal
+        });
+        d
+    }
+
+    #[test]
+    fn sandbox_list_drops_system_disks_and_finds_by_path_and_uuid() {
+        set_sandbox_volumes(vec![
+            sandbox_disk("home", Some("/home"), false),
+            sandbox_disk("boot", Some("/boot/efi"), false),
+            sandbox_disk("media", Some("/run/media/me/Media"), true),
+            sandbox_disk("nested", Some("/run/media/me/Media/inner"), true),
+            sandbox_disk("shelf", None, true),
+        ]);
+        let all = sandbox_volumes();
+        assert_eq!(all.len(), 3, "the running system's disks are left out");
+        assert_eq!(
+            sandbox_mount("media"),
+            Some(PathBuf::from("/run/media/me/Media"))
+        );
+        assert_eq!(sandbox_mount("shelf"), None, "not mounted");
+        assert_eq!(sandbox_mount("home"), None);
+        let id = |p: &str| identity_for_path(&all, Path::new(p)).and_then(|i| i.fs_uuid);
+        assert_eq!(
+            id("/run/media/me/Media/photos/a.jpg").as_deref(),
+            Some("media")
+        );
+        assert_eq!(
+            id("/run/media/me/Media/inner/x").as_deref(),
+            Some("nested"),
+            "the deepest mount wins"
+        );
+        assert_eq!(id("/run/media/me/Other"), None);
+        assert_eq!(id("/run/media/me/MediaX/a"), None, "whole path parts only");
+        set_sandbox_volumes(Vec::new());
+    }
+
+    #[test]
+    fn mount_table_gives_the_type_even_for_names_with_spaces() {
+        let table = "\
+36 35 8:1 / /run/media/me/Media rw,nosuid - ext4 /dev/sda1 rw
+37 35 8:2 / /run/media/me/My\\040Disk rw,nosuid - exfat /dev/sda2 rw
+";
+        assert_eq!(
+            mount_fs_type(table, Path::new("/run/media/me/Media")).as_deref(),
+            Some("ext4")
+        );
+        assert_eq!(
+            mount_fs_type(table, Path::new("/run/media/me/My Disk")).as_deref(),
+            Some("exfat")
+        );
+        assert_eq!(mount_fs_type(table, Path::new("/nope")), None);
     }
 
     #[test]
