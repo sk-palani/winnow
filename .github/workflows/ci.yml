@@ -40,7 +40,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace -- -D warnings
 
-      - name: Clippy (store build: no administrator scan)
+      - name: Clippy (store build, no administrator scan)
         run: cargo clippy -p winnow-gtk --no-default-features -- -D warnings
 
       - name: Test
