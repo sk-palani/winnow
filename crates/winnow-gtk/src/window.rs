@@ -308,7 +308,18 @@ mod imp {
                 }
             }
 
-            self.min_size_spin.set_value(1024.0);
+            let prefs = crate::preferences_ui::load();
+            self.min_size_spin.set_value(prefs.min_size as f64);
+            self.hidden_switch.set_active(prefs.include_hidden);
+            self.cross_fs_switch.set_active(prefs.cross_filesystems);
+            {
+                let mut session = self.session.borrow_mut();
+                session.min_size = prefs.min_size;
+                session.include_hidden = prefs.include_hidden;
+                session.cross_filesystems = prefs.cross_filesystems;
+                session.excludes = prefs.excludes.clone();
+            }
+            *self.exclude_patterns.borrow_mut() = prefs.excludes;
             self.hidden_switch.set_title("Include hidden files");
             self.cross_fs_switch.set_title("Scan across filesystems");
             self.pause_btn.set_tooltip_text(Some("Pause"));
@@ -555,6 +566,17 @@ impl WinnowWindow {
     }
 
     fn add_actions(&self) {
+        let win = self.clone();
+        let prefs = gio::SimpleAction::new("preferences", None);
+        prefs.connect_activate(move |_, _| {
+            let toast: std::rc::Rc<dyn Fn(&str)> = {
+                let w = win.clone();
+                std::rc::Rc::new(move |m| w.toast(m))
+            };
+            crate::preferences_ui::show(win.upcast_ref(), toast);
+        });
+        self.add_action(&prefs);
+
         let win = self.clone();
         let new_scan = gio::SimpleAction::new("new-scan", None);
         new_scan.connect_activate(move |_, _| {
@@ -866,6 +888,15 @@ impl WinnowWindow {
         let win = self.clone();
         disks_btn.connect_clicked(move |_| win.open_disks());
         header.pack_start(&disks_btn);
+        let menu = gio::Menu::new();
+        menu.append(Some("Preferences"), Some("win.preferences"));
+        let menu_btn = gtk::MenuButton::new();
+        menu_btn.set_icon_name("open-menu-symbolic");
+        menu_btn.set_menu_model(Some(&menu));
+        menu_btn.set_primary(true);
+        menu_btn.set_tooltip_text(Some("Main menu"));
+        menu_btn.update_property(&[gtk::accessible::Property::Label("Main menu")]);
+        header.pack_end(&menu_btn);
         toolbar.add_top_bar(&header);
 
         let clamp = adw::Clamp::new();

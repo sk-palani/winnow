@@ -53,6 +53,9 @@ struct Disks {
     /// How files are fingerprinted: 0 every byte, 1 fast (5% from each end), 2 names
     /// and sizes only.
     mode: Cell<u32>,
+    /// Preference: tick "read folders I cannot open" in the Add Disk window.
+    #[cfg(feature = "elevated")]
+    admin_default: bool,
     search_gen: Cell<u64>,
     list_gen: Cell<u64>,
     /// Set to stop the search that is running when a newer one starts.
@@ -128,6 +131,7 @@ pub fn push_disks_page(
     toast: Toast,
     find_duplicates: FindDuplicates,
 ) {
+    let prefs = crate::preferences_ui::load();
     let ctx = Rc::new(Disks {
         nav: nav.clone(),
         parent: parent.clone(),
@@ -137,8 +141,10 @@ pub fn push_disks_page(
         scans: RefCell::new(Vec::new()),
         next_job: Cell::new(1),
         scan_list: gtk::ListBox::new(),
-        similar: Cell::new(false),
-        mode: Cell::new(0),
+        similar: Cell::new(prefs.fingerprint_photos),
+        mode: Cell::new(prefs.fingerprint.index()),
+        #[cfg(feature = "elevated")]
+        admin_default: prefs.admin_scan,
         search_gen: Cell::new(0),
         list_gen: Cell::new(0),
         search_cancel: RefCell::new(Arc::new(AtomicBool::new(false))),
@@ -175,11 +181,12 @@ pub fn push_disks_page(
     ctx.add_btn
         .set_tooltip_text(Some("Scan a plugged-in disk and add it to the catalog"));
     header.pack_end(&ctx.add_btn);
+    header.pack_end(&transfer_menu(&ctx));
     let c = ctx.clone();
     ctx.add_btn.connect_clicked(move |_| choose_disk_folder(&c));
 
     ctx.search
-        .set_placeholder_text(Some("Search all disks by name"));
+        .set_placeholder_text(Some("Search all disks by name (-word leaves it out)"));
     ctx.search
         .update_property(&[gtk::accessible::Property::Label("Search all disks")]);
     let c = ctx.clone();
@@ -378,6 +385,45 @@ fn read_detail(cat: &Catalog, id: winnow_core::DiskId) -> RowInfo {
 /// Read the catalog off the main thread (a large one is slow to read from a cold
 /// disk cache). The list appears as soon as the quick part is read; the figures
 /// that take longer fill in row by row.
+/// Export / Import menu for the header.
+fn transfer_menu(ctx: &Rc<Disks>) -> gtk::MenuButton {
+    let pop = gtk::Popover::new();
+    let col = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    col.set_margin_top(4);
+    col.set_margin_bottom(4);
+    col.set_margin_start(4);
+    col.set_margin_end(4);
+    let button = gtk::MenuButton::new();
+    button.set_icon_name("document-send-symbolic");
+    button.set_tooltip_text(Some("Export or import settings and disks"));
+    button.update_property(&[gtk::accessible::Property::Label("Export or import")]);
+    for (label, export) in [("Export…", true), ("Import…", false)] {
+        let item = gtk::Button::with_label(label);
+        item.add_css_class("flat");
+        if let Some(child) = item.child().and_downcast::<gtk::Label>() {
+            child.set_xalign(0.0);
+        }
+        let (c, pop) = (ctx.clone(), pop.clone());
+        item.connect_clicked(move |_| {
+            pop.popdown();
+            if export {
+                crate::transfer_ui::show_export(&c.parent, c.toast.clone());
+            } else {
+                let again = c.clone();
+                crate::transfer_ui::show_import(
+                    &c.parent,
+                    c.toast.clone(),
+                    Rc::new(move || refresh_list(&again)),
+                );
+            }
+        });
+        col.append(&item);
+    }
+    pop.set_child(Some(&col));
+    button.set_popover(Some(&pop));
+    button
+}
+
 fn refresh_list(ctx: &Rc<Disks>) {
     let generation = ctx.list_gen.get() + 1;
     ctx.list_gen.set(generation);
@@ -1030,6 +1076,7 @@ fn name_and_scan(ctx: &Rc<Disks>, mount: PathBuf) {
                 "Re-reads with permission to open any folder. Read-only: nothing on the disk is changed.",
             ));
             c.set_visible(crate::elevated::available());
+            c.set_active(ctx.admin_default);
             extra.append(&c);
             c
         };
@@ -1202,6 +1249,7 @@ fn run_search(ctx: &Rc<Disks>) {
         min_size: chosen.min_size,
         max_size: chosen.max_size,
         extensions: chosen.extensions,
+        exclude_extensions: chosen.exclude_extensions,
         disks,
     };
     if filter.is_empty() {
@@ -2095,25 +2143,53 @@ fn with_mount(
     let ctx = ctx.clone();
     glib::spawn_future_local(async move {
         let plan = gio::spawn_blocking(move || {
-            let plan = winnow_core::plan_mount(None, fs_uuid.as_deref(), &list_filesystems());
-            match plan {
-                MountPlan::Mount(device) => Some(mount_device(&device).map(MountPlan::Use)),
-                other => Some(Ok(other)),
-            }
+            winnow_core::plan_mount(None, fs_uuid.as_deref(), &list_filesystems())
         })
-        .await
-        .ok()
-        .flatten();
+        .await;
         match plan {
-            Some(Ok(MountPlan::Use(path))) => f(path),
-            Some(Ok(MountPlan::NotPlugged)) => {
+            Ok(MountPlan::Use(path)) => f(path),
+            Ok(MountPlan::Mount(device)) => match mount_plugged_disk(device).await {
+                Ok(path) => f(path),
+                Err(e) => (ctx.toast)(&format!("Could not mount the disk: {e}")),
+            },
+            Ok(MountPlan::NotPlugged) => {
                 (ctx.toast)("This disk is not plugged in. Plug it in and try again.")
             }
-            Some(Ok(_)) => folder_dialog(&ctx, "Choose the Disk's Folder", f),
-            Some(Err(e)) => (ctx.toast)(&format!("Could not mount the disk: {e}")),
-            None => (ctx.toast)("Could not look for the disk"),
+            Ok(MountPlan::Ask) => folder_dialog(&ctx, "Choose the Disk's Folder", f),
+            Err(_) => (ctx.toast)("Could not look for the disk"),
         }
     });
+}
+
+/// Mount a plugged-in disk and return where it landed. Inside a Flatpak there is
+/// no `udisksctl`, so the desktop's own volume service (GIO) does it instead.
+async fn mount_plugged_disk(device: String) -> Result<PathBuf, String> {
+    if winnow_core::in_flatpak() {
+        return mount_through_gio(&device).await;
+    }
+    gio::spawn_blocking(move || mount_device(&device))
+        .await
+        .map_err(|_| "the mount did not finish".to_string())?
+}
+
+async fn mount_through_gio(device: &str) -> Result<PathBuf, String> {
+    let volume = gio::VolumeMonitor::get()
+        .volumes()
+        .into_iter()
+        .find(|v| {
+            v.identifier(gio::VOLUME_IDENTIFIER_KIND_UNIX_DEVICE)
+                .is_some_and(|id| id == device)
+        })
+        .ok_or_else(|| "the system does not list this disk".to_string())?;
+    let root = |v: &gio::Volume| v.get_mount().and_then(|m| m.root().path());
+    if let Some(path) = root(&volume) {
+        return Ok(path);
+    }
+    volume
+        .mount_future(gio::MountMountFlags::NONE, gio::MountOperation::NONE)
+        .await
+        .map_err(|e| e.message().to_string())?;
+    root(&volume).ok_or_else(|| "it mounted, but its folder is not visible here".to_string())
 }
 
 fn start_health(ctx: &Rc<Disks>, ui: ProgressUi, label: String, mount: PathBuf) {
@@ -2126,13 +2202,16 @@ fn start_health(ctx: &Rc<Disks>, ui: ProgressUi, label: String, mount: PathBuf) 
             let device = detect_drive_device(&mount).ok_or_else(|| {
                 "could not find the drive behind that folder (is it a mounted disk?)".to_string()
             })?;
-            // pkexec shows the system password dialog; smartctl needs root.
-            let (report, raw) = health::collect_elevated(&device, Some("pkexec"), now())
-                .map_err(|e| e.to_string())?;
             let mut cat = Catalog::open_default().map_err(|e| e.to_string())?;
             let Some((id, _)) = cat.disk_by_label(&label).map_err(|e| e.to_string())? else {
                 return Err("disk is not in the catalog".into());
             };
+            // Start with the type that worked last time: a wrong one can take a while.
+            let preferred = cat.last_health_type(id);
+            // pkexec shows the system password dialog; smartctl needs root.
+            let (report, raw) =
+                health::collect_elevated_with(&device, Some("pkexec"), now(), preferred.as_deref())
+                    .map_err(|e| e.to_string())?;
             cat.record_health(id, report, &raw)
                 .map_err(|e| e.to_string())
         },
@@ -2322,6 +2401,7 @@ fn health_group(
     let group = adw::PreferencesGroup::new();
     group.set_title("Health");
     // The check sits right here, at the top of the Overview, not in Manage.
+    let sandboxed = winnow_core::in_flatpak();
     let button = gtk::Button::with_label("Check Health");
     button.set_valign(gtk::Align::Center);
     button.set_tooltip_text(Some(
@@ -2344,12 +2424,25 @@ fn health_group(
             });
         });
     }
-    group.set_header_suffix(Some(&button));
+    // DECISION: in a Flatpak the drive cannot be opened (no root, no smartctl), so
+    // say so instead of offering a button that can only fail.
+    if !sandboxed {
+        group.set_header_suffix(Some(&button));
+    }
     let Some(h) = &facts.health else {
-        group.add(&info_row(
-            "No health check yet",
-            "Run Check Health while the disk is plugged in.",
-        ));
+        group.add(&if sandboxed {
+            info_row(
+                "Health checks are not available here",
+                "Reading SMART data needs direct access to the drive, which the Flatpak \
+                 sandbox does not allow. Install Winnow from source, or check the drive with \
+                 GNOME Disks.",
+            )
+        } else {
+            info_row(
+                "No health check yet",
+                "Run Check Health while the disk is plugged in.",
+            )
+        });
         return group;
     };
     let overall = adw::ActionRow::new();

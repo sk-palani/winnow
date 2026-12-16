@@ -52,6 +52,8 @@ pub struct Chosen {
     pub min_size: Option<u64>,
     pub max_size: Option<u64>,
     pub extensions: Vec<String>,
+    /// Types to leave out: the Leave Out buttons and anything typed with a `-`.
+    pub exclude_extensions: Vec<String>,
     pub connection: Connection,
     pub disk: Option<DiskId>,
 }
@@ -63,6 +65,8 @@ pub struct Filters {
     min_row: adw::ActionRow,
     max_row: adw::ActionRow,
     toggles: Vec<gtk::ToggleButton>,
+    /// The same groups, to leave out instead of keep.
+    leave_out: Vec<gtk::ToggleButton>,
     other: adw::EntryRow,
     connection: adw::ComboRow,
     disk: adw::ComboRow,
@@ -137,8 +141,36 @@ impl Filters {
         types.append(&flow);
         root.add_row(&types);
         let other = adw::EntryRow::new();
-        other.set_title("Other Types (for example iso, mkv, log)");
+        other.set_title("Other Types (for example iso, mkv, log, or -svg to leave one out)");
         root.add_row(&other);
+
+        // The same groups again, to leave out. Turning one on here turns the
+        // matching "keep" button off, and the other way round.
+        let out_flow = gtk::FlowBox::new();
+        out_flow.set_selection_mode(gtk::SelectionMode::None);
+        out_flow.set_max_children_per_line(6);
+        out_flow.set_row_spacing(6);
+        out_flow.set_column_spacing(6);
+        out_flow.set_homogeneous(false);
+        let leave_out: Vec<gtk::ToggleButton> = GROUPS
+            .iter()
+            .map(|c| {
+                let t = gtk::ToggleButton::with_label(c.label());
+                t.set_tooltip_text(Some(&format!("Leave out {}", c.label().to_lowercase())));
+                out_flow.append(&t);
+                t
+            })
+            .collect();
+        let out_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        out_box.set_margin_top(10);
+        out_box.set_margin_bottom(10);
+        out_box.set_margin_start(12);
+        out_box.set_margin_end(12);
+        let out_heading = gtk::Label::new(Some("Leave Out"));
+        out_heading.set_halign(gtk::Align::Start);
+        out_box.append(&out_heading);
+        out_box.append(&out_flow);
+        root.add_row(&out_box);
 
         let connection = adw::ComboRow::new();
         connection.set_title("Connection");
@@ -168,6 +200,7 @@ impl Filters {
             min_row,
             max_row,
             toggles,
+            leave_out,
             other,
             connection,
             disk,
@@ -198,9 +231,28 @@ impl Filters {
             }
             w.changed();
         });
-        for t in &f.toggles {
+        for (i, t) in f.toggles.iter().enumerate() {
             let w = f.clone();
-            t.connect_toggled(move |_| w.changed());
+            t.connect_toggled(move |b| {
+                if b.is_active() && !w.quiet.get() {
+                    // Keeping and leaving out the same group cancel out.
+                    w.quiet.set(true);
+                    w.leave_out[i].set_active(false);
+                    w.quiet.set(false);
+                }
+                w.changed();
+            });
+        }
+        for (i, t) in f.leave_out.iter().enumerate() {
+            let w = f.clone();
+            t.connect_toggled(move |b| {
+                if b.is_active() && !w.quiet.get() {
+                    w.quiet.set(true);
+                    w.toggles[i].set_active(false);
+                    w.quiet.set(false);
+                }
+                w.changed();
+            });
         }
         let w = f.clone();
         f.other.connect_changed(move |_| w.changed());
@@ -233,7 +285,7 @@ impl Filters {
         self.quiet.set(true);
         self.min.set_value(0.0);
         self.max.set_value(LAST as f64);
-        for t in &self.toggles {
+        for t in self.toggles.iter().chain(&self.leave_out) {
             t.set_active(false);
         }
         self.other.set_text("");
@@ -263,20 +315,37 @@ impl Filters {
     pub fn chosen(&self) -> Chosen {
         let (lo, hi) = (self.min.value() as usize, self.max.value() as usize);
         let mut extensions: Vec<String> = Vec::new();
+        let mut exclude_extensions: Vec<String> = Vec::new();
         for (t, c) in self.toggles.iter().zip(GROUPS) {
             if t.is_active() {
                 extensions.extend(c.extensions().iter().map(|e| e.to_string()));
             }
         }
-        extensions.extend(
-            self.other
-                .text()
-                .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
-                .map(|e| e.trim().trim_start_matches(['.', '*']).to_lowercase())
-                .filter(|e| !e.is_empty()),
-        );
+        for (t, c) in self.leave_out.iter().zip(GROUPS) {
+            if t.is_active() {
+                exclude_extensions.extend(c.extensions().iter().map(|e| e.to_string()));
+            }
+        }
+        // Typed types: `iso` keeps, `-svg` leaves out.
+        for word in self
+            .other
+            .text()
+            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .filter(|w| !w.is_empty())
+        {
+            let (list, word) = match word.strip_prefix('-') {
+                Some(rest) => (&mut exclude_extensions, rest),
+                None => (&mut extensions, word),
+            };
+            let ext = word.trim_start_matches(['.', '*']).to_lowercase();
+            if !ext.is_empty() {
+                list.push(ext);
+            }
+        }
         extensions.sort();
         extensions.dedup();
+        exclude_extensions.sort();
+        exclude_extensions.dedup();
         let disk = match self.disk.selected() {
             0 | gtk::INVALID_LIST_POSITION => None,
             n => self.disks.borrow().get(n as usize - 1).map(|(id, _)| *id),
@@ -285,6 +354,7 @@ impl Filters {
             min_size: (lo > 0).then(|| STOPS[lo]),
             max_size: (hi < LAST).then(|| STOPS[hi]),
             extensions,
+            exclude_extensions,
             connection: match self.connection.selected() {
                 1 => Connection::PluggedIn,
                 2 => Connection::Shelved,
@@ -309,6 +379,9 @@ impl Filters {
         }
         if !c.extensions.is_empty() {
             parts.push("types".into());
+        }
+        if !c.exclude_extensions.is_empty() {
+            parts.push("types left out".into());
         }
         match c.connection {
             Connection::PluggedIn => parts.push("plugged in".into()),

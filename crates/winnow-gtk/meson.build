@@ -10,9 +10,21 @@ else
   cargo_flags = ''
 endif
 
+# The administrator scan runs `pkexec`, which a sandbox cannot do: it is off unless
+# asked for (-Dadmin_scan=enabled). `cargo run` in a checkout still has it by default.
+if get_option('admin_scan').enabled()
+  cargo_flags += ' --features elevated'
+else
+  cargo_flags += ' --no-default-features'
+endif
+if get_option('offline')
+  cargo_flags += ' --offline --locked'
+endif
+
+# A CARGO_HOME set by the packager (vendored crates) wins over our own directory.
 build_script = '''
 set -euo pipefail
-export CARGO_HOME="@0@"
+export CARGO_HOME="${CARGO_HOME:-@0@}"
 cargo build --package winnow-gtk --manifest-path "@1@" --target-dir "@2@" @3@
 cp "@2@/@4@/winnow-gtk" "$1"
 '''.format(cargo_home, manifest, cargo_target, cargo_flags, cargo_profile)

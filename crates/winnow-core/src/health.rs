@@ -245,22 +245,124 @@ pub fn collect_elevated(
     elevate: Option<&str>,
     taken: i64,
 ) -> Result<(HealthReport, String), HealthError> {
+    collect_elevated_with(device, elevate, taken, None)
+}
+
+/// [`collect_elevated`], trying `preferred` (the `-d` type that worked last time
+/// for this disk, see [`remembered_type`]) before the others.
+pub fn collect_elevated_with(
+    device: &Path,
+    elevate: Option<&str>,
+    taken: i64,
+    preferred: Option<&str>,
+) -> Result<(HealthReport, String), HealthError> {
     let dev = device.display().to_string();
-    let first = run_smartctl(&dev, elevate, None)?;
-    let mut report = parse_smartctl(&first, &dev, taken)?;
-    let mut raw = first;
-    if report.verdict == Verdict::Unknown {
-        // Many USB-SATA bridges only answer when told the protocol.
-        if let Ok(second) = run_smartctl(&dev, elevate, Some("sat")) {
-            if let Ok(retry) = parse_smartctl(&second, &dev, taken) {
-                if retry.verdict != Verdict::Unknown {
-                    report = retry;
-                    raw = second;
-                }
-            }
+    let attempts = attempt_order(preferred);
+    // Many USB bridges only answer when told the protocol; portable NVMe SSDs
+    // (e.g. WD Passport SSD) sit behind ASMedia/JMicron/Realtek chips.
+    // DECISION: with a privilege helper, every attempt runs inside ONE
+    // elevated call, so the user types their password once, not once per type.
+    let outputs: Box<dyn Iterator<Item = Result<Vec<u8>, HealthError>>> = match elevate {
+        Some(helper) => Box::new(
+            run_elevated_attempts(&dev, helper, &attempts)?
+                .into_iter()
+                .map(Ok),
+        ),
+        None => Box::new(
+            attempts
+                .iter()
+                .map(|t| (t != AUTO).then_some(t.as_str()))
+                .map(|t| run_smartctl(&dev, None, t)),
+        ),
+    };
+    let mut best: Option<(HealthReport, Vec<u8>)> = None;
+    for out in outputs {
+        let out = out?;
+        let Ok(report) = parse_smartctl(&out, &dev, taken) else {
+            continue;
+        };
+        let known = report.verdict != Verdict::Unknown;
+        if best.is_none() || known {
+            best = Some((report, out));
+        }
+        if known {
+            break;
         }
     }
+    let (report, raw) =
+        best.ok_or_else(|| HealthError::Io(std::io::Error::other("smartctl produced no output")))?;
     Ok((report, String::from_utf8_lossy(&raw).into_owned()))
+}
+
+/// `smartctl -d` types tried, in order, when the default read gives nothing.
+const BRIDGE_TYPES: [&str; 5] = ["sat", "sntasmedia", "sntjmicron", "sntrealtek", "sat,12"];
+
+/// The "no `-d` option" attempt.
+const AUTO: &str = "auto";
+
+/// Types to try, best guess first: the remembered one, then the default read,
+/// then each bridge type. Never repeats, and only accepts safe type names.
+fn attempt_order(preferred: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let all = preferred
+        .into_iter()
+        .chain(std::iter::once(AUTO))
+        .chain(BRIDGE_TYPES.iter().copied());
+    for t in all {
+        let ok = !t.is_empty()
+            && t.len() <= 24
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == ',' || c == '+');
+        if ok && !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+/// The `-d` type a stored smartctl reading was made with (`None` if it used the
+/// default). Lets the next check start with what worked.
+pub fn remembered_type(raw: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let argv = v.pointer("/smartctl/argv")?.as_array()?;
+    let at = argv.iter().position(|a| a.as_str() == Some("-d"))?;
+    let t = argv.get(at + 1)?.as_str()?;
+    attempt_order(Some(t)).first().filter(|f| *f == t).cloned()
+}
+
+/// Shell loop run once under the privilege helper: one smartctl per `-d` type
+/// (given as arguments after the device), outputs separated by a marker line,
+/// stopping at the first that answers. Each try is capped at 20 s so a bridge
+/// that hangs cannot stall the check. Nothing is spliced into the script text.
+const ATTEMPTS_SCRIPT: &str = r#"dev=$1; shift
+for t in "$@"; do
+  if [ "$t" = auto ]; then o=$(timeout 20 smartctl --json=c --all "$dev"); else o=$(timeout 20 smartctl --json=c --all -d "$t" "$dev"); fi
+  printf '%s\n@@@WINNOW@@@\n' "$o"
+  case "$o" in *'"smart_status"'*) break;; esac
+done"#;
+
+fn run_elevated_attempts(
+    dev: &str,
+    helper: &str,
+    attempts: &[String],
+) -> Result<Vec<Vec<u8>>, HealthError> {
+    let out = Command::new(helper)
+        .args(["sh", "-c", ATTEMPTS_SCRIPT, "winnow-smart", dev])
+        .args(attempts)
+        .output()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                HealthError::SmartctlMissing
+            } else {
+                HealthError::Io(e)
+            }
+        })?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text
+        .split("@@@WINNOW@@@")
+        .map(|p| p.trim().as_bytes().to_vec())
+        .filter(|p| !p.is_empty())
+        .collect())
 }
 
 fn run_smartctl(
@@ -416,5 +518,106 @@ mod tests {
             Some(PathBuf::from("/dev/sdb"))
         );
         assert_eq!(parse_drive_device(json, 1, 1), None);
+    }
+
+    #[test]
+    fn elevated_attempts_run_in_one_call_and_stop_at_the_first_answer() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        // Fake smartctl: only `-d sntasmedia` answers; every call is logged.
+        let fake = dir.path().join("smartctl");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {}\ncase \"$*\" in *sntasmedia*) echo '{{\"smart_status\":{{\"passed\":true}}}}';; *) echo '{{}}';; esac\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Fake helper: runs the command with the fake smartctl first on PATH.
+        let helper = dir.path().join("helper");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\nPATH={}:$PATH exec \"$@\"\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let outs =
+            run_elevated_attempts("/dev/fake", helper.to_str().unwrap(), &attempt_order(None))
+                .unwrap();
+        assert_eq!(outs.len(), 3, "default, sat, sntasmedia, then stop");
+        assert!(String::from_utf8_lossy(&outs[2]).contains("smart_status"));
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(calls.lines().count(), 3);
+        assert!(!calls.contains("sntjmicron"));
+    }
+
+    #[test]
+    fn the_remembered_type_goes_first_without_repeats() {
+        let o = attempt_order(Some("sntasmedia"));
+        assert_eq!(o[0], "sntasmedia");
+        assert_eq!(o.iter().filter(|t| *t == "sntasmedia").count(), 1);
+        assert!(o.contains(&"auto".to_string()) && o.contains(&"sat".to_string()));
+        assert_eq!(attempt_order(None)[0], "auto");
+    }
+
+    #[test]
+    fn unsafe_type_names_are_ignored() {
+        let o = attempt_order(Some("x; rm -rf /"));
+        assert!(!o.iter().any(|t| t.contains(';')));
+        assert_eq!(o[0], "auto");
+    }
+
+    #[test]
+    fn reads_the_type_from_a_stored_reading() {
+        let raw =
+            r#"{"smartctl":{"argv":["smartctl","--json=c","--all","-d","sntrealtek","/dev/sda"]}}"#;
+        assert_eq!(remembered_type(raw).as_deref(), Some("sntrealtek"));
+        assert_eq!(
+            remembered_type(r#"{"smartctl":{"argv":["smartctl","/dev/sda"]}}"#),
+            None
+        );
+        assert_eq!(remembered_type("not json"), None);
+    }
+
+    #[test]
+    fn a_preferred_type_is_tried_first_in_the_elevated_call() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        let fake = dir.path().join("smartctl");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {}\ncase \"$*\" in *sntasmedia*) echo '{{\"smart_status\":{{\"passed\":true}}}}';; *) echo '{{}}';; esac\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let helper = dir.path().join("helper");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\nPATH={}:$PATH exec \"$@\"\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let outs = run_elevated_attempts(
+            "/dev/fake",
+            helper.to_str().unwrap(),
+            &attempt_order(Some("sntasmedia")),
+        )
+        .unwrap();
+        assert_eq!(outs.len(), 1, "first try answers, so only one smartctl run");
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
     }
 }
