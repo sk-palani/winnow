@@ -5,7 +5,7 @@
 //! uses `lsblk`; mounting uses `udisksctl`, which the desktop already allows
 //! for removable drives without a password.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
@@ -199,6 +199,17 @@ fn parse_filesystems(json: &[u8]) -> Vec<DetectedFs> {
     out
 }
 
+/// Whether the app runs inside a Flatpak sandbox. There, host tools such as
+/// `udisksctl`, `smartctl` and `pkexec` are not available, and raw drives cannot
+/// be opened, so the features that need them are switched off or use GIO instead.
+pub fn in_flatpak() -> bool {
+    in_flatpak_at(Path::new("/.flatpak-info"))
+}
+
+fn in_flatpak_at(marker: &Path) -> bool {
+    marker.exists()
+}
+
 /// Mount a detected filesystem through udisks (no password for removable
 /// drives) and return where it landed. Already-mounted is success.
 pub fn mount_device(device: &str) -> Result<PathBuf, String> {
@@ -346,6 +357,15 @@ mod tests {
         let internal = &found[2];
         assert!(!internal.external);
         assert_eq!(internal.transport.as_deref(), Some("sata"));
+    }
+
+    #[test]
+    fn sandbox_marker_decides_in_flatpak() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join(".flatpak-info");
+        assert!(!in_flatpak_at(&marker));
+        std::fs::write(&marker, "[Application]\n").unwrap();
+        assert!(in_flatpak_at(&marker));
     }
 
     #[test]

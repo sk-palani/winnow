@@ -1,0 +1,12 @@
+option(
+  'admin_scan',
+  type: 'feature',
+  value: 'disabled',
+  description: 'Build the "read folders I cannot open" scan (needs pkexec; not for Flatpak)',
+)
+option(
+  'offline',
+  type: 'boolean',
+  value: false,
+  description: 'Build Rust code with --offline --locked (vendored sources, as on Flathub)',
+)

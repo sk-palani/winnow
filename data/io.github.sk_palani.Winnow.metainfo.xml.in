@@ -2,18 +2,25 @@
 <component type="desktop-application">
   <id>io.github.sk_palani.Winnow</id>
   <name>Winnow</name>
-  <summary>Find and clean up duplicate files and similar photos</summary>
+  <summary>Clean up duplicates, catalog disks</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
   <developer id="io.github.sk_palani">
     <name>sk-palani</name>
   </developer>
   <description>
-    <p>Keep the grain, lose the chaff.</p>
     <p>
-      Winnow scans folders for identical files and similar photos, helps you
-      choose which copy to keep, and moves the rest to the Trash with Undo.
+      Winnow finds identical files and similar photos, helps you choose which
+      copy to keep, and moves the rest to the Trash with Undo. Nothing is ever
+      deleted permanently, and at least one copy of every file always stays.
     </p>
+    <p>Keep the grain, lose the chaff. Winnow also keeps an offline catalog of your loose hard disks:</p>
+    <ul>
+      <li>See what is on each disk, even when it sits on a shelf</li>
+      <li>Search every disk at once by name, size, type or disk, and leave out what you do not want</li>
+      <li>Find which disks hold copies of the same file</li>
+      <li>Move your preferences and disk layouts to another computer with export and import</li>
+    </ul>
   </description>
   <branding>
     <color type="primary" scheme_preference="light">#f3e5c6</color>
@@ -22,11 +29,17 @@
   <launchable type="desktop-id">io.github.sk_palani.Winnow.desktop</launchable>
   <url type="homepage">https://github.com/sk-palani/winnow</url>
   <url type="bugtracker">https://github.com/sk-palani/winnow/issues</url>
+  <url type="vcs-browser">https://github.com/sk-palani/winnow</url>
   <content_rating type="oars-1.1"/>
   <releases>
     <release version="0.1.0" date="2026-12-07">
       <description>
-        <p>Initial scaffold.</p>
+        <p>First release:</p>
+        <ul>
+          <li>Find identical files and similar photos, with Trash and Undo</li>
+          <li>Catalog loose disks and search them offline</li>
+          <li>Preferences, plus export and import of your disk list</li>
+        </ul>
       </description>
     </release>
   </releases>

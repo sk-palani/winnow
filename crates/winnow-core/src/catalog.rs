@@ -1512,43 +1512,59 @@ impl Catalog {
             args.push((max.min(i64::MAX as u64) as i64).into());
             clauses.push(format!("f.size <= ?{}", args.len()));
         }
-        let exts: Vec<String> = filter
-            .extensions
-            .iter()
-            .map(|e| e.trim().trim_start_matches(['.', '*']).to_ascii_lowercase())
-            .filter(|e| !e.is_empty())
-            .collect();
-        if !exts.is_empty() {
+        let clean = |list: &[String]| -> Vec<String> {
+            list.iter()
+                .map(|e| e.trim().trim_start_matches(['.', '*']).to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+                .collect()
+        };
+        for (list, negate) in [
+            (clean(&filter.extensions), false),
+            (clean(&filter.exclude_extensions), true),
+        ] {
+            if list.is_empty() {
+                continue;
+            }
             // Compare the end of the path with ".ext", one test per distinct
             // extension length (a pattern match per extension is far slower
             // over millions of rows).
             let mut by_len: std::collections::BTreeMap<usize, Vec<String>> = Default::default();
-            for e in exts {
+            for e in list {
                 let dotted = format!(".{e}");
                 by_len
                     .entry(dotted.chars().count())
                     .or_default()
                     .push(dotted);
             }
-            let mut any = Vec::new();
+            let mut parts = Vec::new();
             for (len, list) in by_len {
                 let mut marks = Vec::new();
                 for d in list {
                     args.push(d.into());
                     marks.push(format!("?{}", args.len()));
                 }
-                any.push(format!(
-                    "lower(substr(f.path, -{len})) IN ({})",
+                parts.push(format!(
+                    "lower(substr(f.path, -{len})) {} ({})",
+                    if negate { "NOT IN" } else { "IN" },
                     marks.join(",")
                 ));
             }
-            clauses.push(format!("({})", any.join(" OR ")));
+            // Wanted types: any one may match. Left-out types: none may match.
+            clauses.push(format!(
+                "({})",
+                parts.join(if negate { " AND " } else { " OR " })
+            ));
         }
         // Words are all required (in any order); `*` stands for any text and `?`
         // for one character. Matching is case-insensitive for ASCII.
-        for pattern in search_patterns(&filter.query) {
+        let (wanted, unwanted) = search_patterns(&filter.query);
+        for pattern in wanted {
             args.push(pattern.into());
             clauses.push(format!("f.path LIKE ?{} ESCAPE '\\'", args.len()));
+        }
+        for pattern in unwanted {
+            args.push(pattern.into());
+            clauses.push(format!("f.path NOT LIKE ?{} ESCAPE '\\'", args.len()));
         }
         let sql = format!(
             "SELECT d.label, f.path, f.size, f.hash, f.partial FROM files f
@@ -1632,6 +1648,8 @@ pub struct SearchFilter {
     pub max_size: Option<u64>,
     /// File extensions, with or without a dot; any one may match.
     pub extensions: Vec<String>,
+    /// File extensions to leave out; a file with any one of them is skipped.
+    pub exclude_extensions: Vec<String>,
     /// Only these disks; `None` is every disk.
     pub disks: Option<Vec<DiskId>>,
 }
@@ -1643,31 +1661,37 @@ impl SearchFilter {
             && self.min_size.is_none()
             && self.max_size.is_none()
             && self.extensions.iter().all(|e| e.trim().is_empty())
+            && self.exclude_extensions.iter().all(|e| e.trim().is_empty())
             && self.disks.is_none()
     }
 }
 
-/// LIKE patterns for a search box: one per word, with `*` and `?` as wildcards.
-fn search_patterns(query: &str) -> Vec<String> {
-    query
-        .split_whitespace()
-        .map(|word| {
-            let mut p = String::from("%");
-            for c in word.chars() {
-                match c {
-                    '*' => p.push('%'),
-                    '?' => p.push('_'),
-                    '\\' | '%' | '_' => {
-                        p.push('\\');
-                        p.push(c);
-                    }
-                    c => p.push(c),
+/// LIKE patterns for a search box, as (words to find, words to leave out): one
+/// per word, with `*` and `?` as wildcards. A word that starts with `-` (and
+/// has more after it) is left out, as in `vpn -backup`.
+fn search_patterns(query: &str) -> (Vec<String>, Vec<String>) {
+    let (mut wanted, mut unwanted) = (Vec::new(), Vec::new());
+    for word in query.split_whitespace() {
+        let (negate, word) = match word.strip_prefix('-') {
+            Some(rest) if !rest.is_empty() => (true, rest),
+            _ => (false, word),
+        };
+        let mut p = String::from("%");
+        for c in word.chars() {
+            match c {
+                '*' => p.push('%'),
+                '?' => p.push('_'),
+                '\\' | '%' | '_' => {
+                    p.push('\\');
+                    p.push(c);
                 }
+                c => p.push(c),
             }
-            p.push('%');
-            p
-        })
-        .collect()
+        }
+        p.push('%');
+        if negate { &mut unwanted } else { &mut wanted }.push(p);
+    }
+    (wanted, unwanted)
 }
 
 const MIB: u64 = 1 << 20;
@@ -2148,6 +2172,53 @@ mod tests {
             }),
             1
         );
+    }
+
+    #[test]
+    fn minus_leaves_out_words_and_types() {
+        let data = tempdir().unwrap();
+        let mut cat = Catalog::open(data.path().join("catalog.db")).unwrap();
+        let a = tempdir().unwrap();
+        fs::create_dir_all(a.path().join("backup")).unwrap();
+        fs::write(a.path().join("vpn.conf"), b"1").unwrap();
+        fs::write(a.path().join("vpn-logo.svg"), b"22").unwrap();
+        fs::write(a.path().join("vpn.PNG"), b"333").unwrap();
+        fs::write(a.path().join("backup/vpn.conf"), b"4444").unwrap();
+        let id = cat.upsert_disk("A", &DiskIdentity::default()).unwrap();
+        scan(&mut cat, id, a.path());
+        let n = |q: &str, out: &[&str]| {
+            cat.search_filtered(
+                &SearchFilter {
+                    query: q.into(),
+                    exclude_extensions: out.iter().map(|s| s.to_string()).collect(),
+                    ..SearchFilter::default()
+                },
+                50,
+            )
+            .unwrap()
+            .len()
+        };
+        assert_eq!(n("vpn", &[]), 4);
+        assert_eq!(n("vpn -svg", &[]), 3, "a word with a minus is left out");
+        assert_eq!(n("vpn -backup", &[]), 3, "folders count as words too");
+        assert_eq!(n("vpn -backup -svg", &[]), 2);
+        assert_eq!(n("vpn", &["svg"]), 3);
+        assert_eq!(
+            n("vpn", &[".SVG", "*.png"]),
+            2,
+            "case and dots do not matter"
+        );
+        assert_eq!(
+            n("vpn", &["svg", "conf"]),
+            1,
+            "every left-out type is skipped"
+        );
+        assert_eq!(
+            n("", &["conf"]),
+            2,
+            "leaving a type out is a search by itself"
+        );
+        assert_eq!(n("-", &[]), 1, "a lone minus is just a dash to find");
     }
 
     #[test]

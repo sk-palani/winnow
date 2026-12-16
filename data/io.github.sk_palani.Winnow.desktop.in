@@ -5,7 +5,7 @@ Exec=winnow-gtk
 Icon=io.github.sk_palani.Winnow
 Terminal=false
 Type=Application
-Categories=Utility;Filesystem;
+Categories=System;Filesystem;
 StartupNotify=true
 # Translators: Search terms to find this application. Do not translate or localize the semicolons. The list must also end with a semicolon.
-Keywords=duplicate;files;photos;similar;cleanup;winnow;
+Keywords=duplicate;files;photos;similar;cleanup;disk;catalog;

@@ -45,7 +45,7 @@ pub use catalog_scan::{
     RunState, ScanIssue, ScanPlan, ScanProgress, ScanReport, TypeStat, WalkProgress,
 };
 pub use config::{ExcludeError, ExcludeSet, FolderRole, ScanConfig, ScanRoot};
-pub use detect::{list_filesystems, mount_device, plan_mount, DetectedFs, MountPlan};
+pub use detect::{in_flatpak, list_filesystems, mount_device, plan_mount, DetectedFs, MountPlan};
 pub use events::{ScanEvent, ScanWarning, Stage};
 pub use health::{detect_drive_device, remembered_type, HealthError, HealthReport, Verdict};
 pub use image_hash::{

@@ -186,7 +186,7 @@ pub fn push_disks_page(
     ctx.add_btn.connect_clicked(move |_| choose_disk_folder(&c));
 
     ctx.search
-        .set_placeholder_text(Some("Search all disks by name"));
+        .set_placeholder_text(Some("Search all disks by name (-word leaves it out)"));
     ctx.search
         .update_property(&[gtk::accessible::Property::Label("Search all disks")]);
     let c = ctx.clone();
@@ -1249,6 +1249,7 @@ fn run_search(ctx: &Rc<Disks>) {
         min_size: chosen.min_size,
         max_size: chosen.max_size,
         extensions: chosen.extensions,
+        exclude_extensions: chosen.exclude_extensions,
         disks,
     };
     if filter.is_empty() {
@@ -2142,25 +2143,53 @@ fn with_mount(
     let ctx = ctx.clone();
     glib::spawn_future_local(async move {
         let plan = gio::spawn_blocking(move || {
-            let plan = winnow_core::plan_mount(None, fs_uuid.as_deref(), &list_filesystems());
-            match plan {
-                MountPlan::Mount(device) => Some(mount_device(&device).map(MountPlan::Use)),
-                other => Some(Ok(other)),
-            }
+            winnow_core::plan_mount(None, fs_uuid.as_deref(), &list_filesystems())
         })
-        .await
-        .ok()
-        .flatten();
+        .await;
         match plan {
-            Some(Ok(MountPlan::Use(path))) => f(path),
-            Some(Ok(MountPlan::NotPlugged)) => {
+            Ok(MountPlan::Use(path)) => f(path),
+            Ok(MountPlan::Mount(device)) => match mount_plugged_disk(device).await {
+                Ok(path) => f(path),
+                Err(e) => (ctx.toast)(&format!("Could not mount the disk: {e}")),
+            },
+            Ok(MountPlan::NotPlugged) => {
                 (ctx.toast)("This disk is not plugged in. Plug it in and try again.")
             }
-            Some(Ok(_)) => folder_dialog(&ctx, "Choose the Disk's Folder", f),
-            Some(Err(e)) => (ctx.toast)(&format!("Could not mount the disk: {e}")),
-            None => (ctx.toast)("Could not look for the disk"),
+            Ok(MountPlan::Ask) => folder_dialog(&ctx, "Choose the Disk's Folder", f),
+            Err(_) => (ctx.toast)("Could not look for the disk"),
         }
     });
+}
+
+/// Mount a plugged-in disk and return where it landed. Inside a Flatpak there is
+/// no `udisksctl`, so the desktop's own volume service (GIO) does it instead.
+async fn mount_plugged_disk(device: String) -> Result<PathBuf, String> {
+    if winnow_core::in_flatpak() {
+        return mount_through_gio(&device).await;
+    }
+    gio::spawn_blocking(move || mount_device(&device))
+        .await
+        .map_err(|_| "the mount did not finish".to_string())?
+}
+
+async fn mount_through_gio(device: &str) -> Result<PathBuf, String> {
+    let volume = gio::VolumeMonitor::get()
+        .volumes()
+        .into_iter()
+        .find(|v| {
+            v.identifier(gio::VOLUME_IDENTIFIER_KIND_UNIX_DEVICE)
+                .is_some_and(|id| id == device)
+        })
+        .ok_or_else(|| "the system does not list this disk".to_string())?;
+    let root = |v: &gio::Volume| v.get_mount().and_then(|m| m.root().path());
+    if let Some(path) = root(&volume) {
+        return Ok(path);
+    }
+    volume
+        .mount_future(gio::MountMountFlags::NONE, gio::MountOperation::NONE)
+        .await
+        .map_err(|e| e.message().to_string())?;
+    root(&volume).ok_or_else(|| "it mounted, but its folder is not visible here".to_string())
 }
 
 fn start_health(ctx: &Rc<Disks>, ui: ProgressUi, label: String, mount: PathBuf) {
@@ -2372,6 +2401,7 @@ fn health_group(
     let group = adw::PreferencesGroup::new();
     group.set_title("Health");
     // The check sits right here, at the top of the Overview, not in Manage.
+    let sandboxed = winnow_core::in_flatpak();
     let button = gtk::Button::with_label("Check Health");
     button.set_valign(gtk::Align::Center);
     button.set_tooltip_text(Some(
@@ -2394,12 +2424,25 @@ fn health_group(
             });
         });
     }
-    group.set_header_suffix(Some(&button));
+    // DECISION: in a Flatpak the drive cannot be opened (no root, no smartctl), so
+    // say so instead of offering a button that can only fail.
+    if !sandboxed {
+        group.set_header_suffix(Some(&button));
+    }
     let Some(h) = &facts.health else {
-        group.add(&info_row(
-            "No health check yet",
-            "Run Check Health while the disk is plugged in.",
-        ));
+        group.add(&if sandboxed {
+            info_row(
+                "Health checks are not available here",
+                "Reading SMART data needs direct access to the drive, which the Flatpak \
+                 sandbox does not allow. Install Winnow from source, or check the drive with \
+                 GNOME Disks.",
+            )
+        } else {
+            info_row(
+                "No health check yet",
+                "Run Check Health while the disk is plugged in.",
+            )
+        });
         return group;
     };
     let overall = adw::ActionRow::new();
