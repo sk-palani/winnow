@@ -177,6 +177,7 @@ Extent scale: **Generated** = written mostly by AI · **Assisted** = human-writt
 | 2026-12-16 | M9 | `catalog.rs`, `filters.rs`, `catalog_ui.rs` | Negative filters: `-word` in the search box, `-ext` in Other Types, and a Leave Out row of type buttons; test for each | Generated | ☐ |
 | 2026-12-16 | M9 | `data/io.github.sk_palani.Winnow.metainfo.xml.in`, `data/io.github.sk_palani.Winnow.desktop.in` | Flathub readiness item 2: shorter summary, fuller description, real release notes, vcs-browser URL; desktop keywords and categories fixed. GSettings schema deliberately left in place | Generated | ☐ |
 | 2026-12-16 | M9 | `.github/workflows/release.yml` | Release workflow: tag-triggered Flatpak bundle with a draft GitHub release, manual run keeps the bundle as an artifact; checks that the versions agree. Uses the existing manifest unchanged | Generated | ☐ |
+| 2026-12-16 | M9 | `.github/workflows/ci.yml` | Fixed invalid YAML that I introduced (a colon in a step name) so CI runs again | Generated | ☐ |
 
 ## Summary for the Flathub PR (fill in before submitting)
 > Approximate share of AI-generated code: __%. Affected areas: __. Everything was reviewed and tested by the maintainer. The manifest and this submission were written by hand.
