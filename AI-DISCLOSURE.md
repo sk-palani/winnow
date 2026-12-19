@@ -181,6 +181,7 @@ Extent scale: **Generated** = written mostly by AI · **Assisted** = human-writt
 | 2026-12-16 | M9 | `crates/winnow-core/src/detect.rs`, `catalog.rs`, `lib.rs`, `crates/winnow-gtk/src/volumes.rs`, `application.rs`, `main.rs`, `catalog_ui.rs` | Flatpak: list disks from GIO's volume monitor because `lsblk` returns no UUID, label or type in the sandbox; disk identity and mount lookups use the same list; tests added | Generated | ☐ |
 | 2026-12-16 | M9 | `packaging/arch/PKGBUILD` | Arch package recipe (builds from a release tag with the administrator scan on, `!lto` for the bundled SQLite); test-built with makepkg from a local archive | Generated | ☐ |
 | 2026-12-16 | M9 | `crates/winnow-core/src/tools.rs`, `lib.rs`, `crates/winnow-gtk/src/preferences_ui.rs`, `catalog_ui/vault_ui.rs` | Preferences: Optional Tools section (installed or missing, copyable install command per distribution; nothing is installed by the app); vault error says when the sandbox is the reason | Generated | ☐ |
+| 2026-12-19 | M9 | `Cargo.toml`, `Cargo.lock`, `meson.build`, `data/io.github.sk_palani.Winnow.metainfo.xml.in`, `packaging/arch/PKGBUILD` | Version bump to 0.1.1 with release notes, so the tag check in the release workflow passes | Generated | ☐ |
 
 ## Summary for the Flathub PR (fill in before submitting)
 > Approximate share of AI-generated code: __%. Affected areas: __. Everything was reviewed and tested by the maintainer. The manifest and this submission were written by hand.

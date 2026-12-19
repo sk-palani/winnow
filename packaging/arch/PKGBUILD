@@ -4,7 +4,7 @@
 # For the AUR, run `updpkgsums` once the tag exists to fill in the checksum.
 
 pkgname=winnow
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc='Find duplicate files and similar photos, and keep an offline catalog of your loose disks'
 arch=('x86_64' 'aarch64')
