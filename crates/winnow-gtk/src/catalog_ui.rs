@@ -2189,6 +2189,8 @@ async fn mount_through_gio(device: &str) -> Result<PathBuf, String> {
         .mount_future(gio::MountMountFlags::NONE, gio::MountOperation::NONE)
         .await
         .map_err(|e| e.message().to_string())?;
+    // Do not wait for the monitor's signal: the next step needs the new mount.
+    crate::volumes::refresh();
     root(&volume).ok_or_else(|| "it mounted, but its folder is not visible here".to_string())
 }
 

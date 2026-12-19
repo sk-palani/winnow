@@ -41,6 +41,7 @@ mod imp {
     impl ApplicationImpl for WinnowApplication {
         fn activate(&self) {
             register_source_icons();
+            crate::volumes::watch();
             let app = self.obj();
             app.set_accels_for_action("win.preferences", &["<Control>comma"]);
             let window = app
