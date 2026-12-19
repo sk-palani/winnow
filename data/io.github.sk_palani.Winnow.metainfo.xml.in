@@ -32,6 +32,16 @@
   <url type="vcs-browser">https://github.com/sk-palani/winnow</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.1" date="2026-12-19">
+      <description>
+        <p>Fixes and small additions:</p>
+        <ul>
+          <li>Fix: Add Disk listed no disks in the Flatpak version</li>
+          <li>Preferences now lists optional helper programs and how to install them</li>
+          <li>Search can leave out words and file types with a minus sign</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-07">
       <description>
         <p>First release:</p>
