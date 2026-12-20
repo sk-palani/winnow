@@ -188,6 +188,23 @@ pub fn show(parent: &gtk::Window, toast: Rc<dyn Fn(&str)>) {
         disks.add(&admin);
     }
     page.add(&disks);
+
+    // Browsing
+    let browsing = adw::PreferencesGroup::new();
+    browsing.set_title("Browsing a Disk");
+    let dense = adw::SpinRow::with_range(10.0, 10_000_000.0, 100.0);
+    dense.set_title("Dense Folders Start At");
+    dense.set_subtitle(
+        "Files directly inside a folder (not in its subfolders) before “Dense Folders” lists it.",
+    );
+    dense.set_value(prefs.dense_folder_files as f64);
+    let s = state.clone();
+    dense.connect_value_notify(move |row| {
+        s.prefs.borrow_mut().dense_folder_files = row.value().max(0.0) as u64;
+        s.save();
+    });
+    browsing.add(&dense);
+    page.add(&browsing);
     page.add(&tools_group(parent, state.toast.clone()));
 
     dialog.add(&page);

@@ -62,6 +62,7 @@ pub(super) fn enqueue(
     mount: PathBuf,
     identity: DiskIdentity,
     elevated: bool,
+    quick: bool,
 ) {
     if ctx.busy.get() {
         (ctx.toast)("Another disk job is still running");
@@ -75,6 +76,9 @@ pub(super) fn enqueue(
         similar_hash: ctx.similar.get(),
         sample_pct: if ctx.mode.get() == 1 { SAMPLE_PCT } else { 0 },
         index_only: ctx.mode.get() == 2,
+        // A quick sync is never run with administrator access: the helper that
+        // does that walks the disk itself.
+        quick: quick && !elevated,
         ..CatalogScanOptions::default()
     };
     let id = ctx.next_job.get();

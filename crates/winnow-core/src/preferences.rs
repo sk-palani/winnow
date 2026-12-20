@@ -19,6 +19,10 @@ pub const DEFAULT_MIN_SIZE: u64 = 16 * 1024;
 
 /// Smallest and largest minimum-size a scan may be told to use (1 byte to 1 TiB).
 const MAX_MIN_SIZE: u64 = 1 << 40;
+/// Bounds for the dense-folder threshold: fewer than 10 is not "dense", and past ten
+/// million no folder qualifies.
+const MIN_DENSE_FILES: u64 = 10;
+const MAX_DENSE_FILES: u64 = 10_000_000;
 
 #[derive(Debug, Error)]
 pub enum PreferencesError {
@@ -78,6 +82,9 @@ pub struct Preferences {
     pub fingerprint_photos: bool,
     /// Disks page: tick "read folders I cannot open" by default (still asks for the password).
     pub admin_scan: bool,
+    /// A folder with at least this many files directly inside it is listed under
+    /// "Dense Folders" when browsing a disk.
+    pub dense_folder_files: u64,
 }
 
 impl Default for Preferences {
@@ -93,6 +100,7 @@ impl Default for Preferences {
             fingerprint: FingerprintDefault::Fast,
             fingerprint_photos: false,
             admin_scan: false,
+            dense_folder_files: crate::catalog::DEFAULT_DENSE_FOLDER_FILES,
         }
     }
 }
@@ -109,6 +117,9 @@ impl Preferences {
         }
         self.excludes = seen;
         self.min_size = self.min_size.min(MAX_MIN_SIZE);
+        self.dense_folder_files = self
+            .dense_folder_files
+            .clamp(MIN_DENSE_FILES, MAX_DENSE_FILES);
         self.version = PREFERENCES_VERSION;
         self
     }
@@ -224,6 +235,22 @@ mod tests {
         .sanitized();
         assert_eq!(prefs.excludes, vec!["a", "b"]);
         assert_eq!(prefs.min_size, MAX_MIN_SIZE);
+    }
+
+    #[test]
+    fn dense_folder_threshold_defaults_and_stays_in_range() {
+        assert_eq!(Preferences::default().dense_folder_files, 1000);
+        // An older file without the setting gets the default.
+        assert_eq!(
+            Preferences::parse(r#"{"min_size": 10}"#)
+                .unwrap()
+                .dense_folder_files,
+            1000
+        );
+        let low = Preferences::parse(r#"{"dense_folder_files": 0}"#).unwrap();
+        assert_eq!(low.dense_folder_files, MIN_DENSE_FILES);
+        let high = Preferences::parse(r#"{"dense_folder_files": 99999999999}"#).unwrap();
+        assert_eq!(high.dense_folder_files, MAX_DENSE_FILES);
     }
 
     #[test]

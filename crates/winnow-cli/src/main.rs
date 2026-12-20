@@ -130,6 +130,10 @@ enum CatalogCommand {
         /// Use no exclusions at all for this disk
         #[arg(long, default_value_t = false, conflicts_with = "exclude")]
         no_default_excludes: bool,
+        /// Only open folders whose modified date changed since the last sync: finds new,
+        /// renamed and deleted files fast, but not a file edited in place
+        #[arg(long, default_value_t = false)]
+        changed_folders: bool,
     },
     /// Show or change the patterns a disk is scanned with
     Excludes {
@@ -363,6 +367,7 @@ fn run_catalog(db: Option<PathBuf>, action: CatalogCommand) -> Result<()> {
                     excludes: excludes_arg(exclude, no_default_excludes),
                     sample_pct: quick_percent,
                     index_only,
+                    quick: false,
                 },
             )?;
         }
@@ -374,6 +379,7 @@ fn run_catalog(db: Option<PathBuf>, action: CatalogCommand) -> Result<()> {
             index_only,
             exclude,
             no_default_excludes,
+            changed_folders,
         } => {
             let Some((id, identity)) = catalog.disk_by_label(&label)? else {
                 bail!("no catalogued disk named \"{label}\"");
@@ -405,6 +411,7 @@ fn run_catalog(db: Option<PathBuf>, action: CatalogCommand) -> Result<()> {
                     excludes: excludes_arg(exclude, no_default_excludes),
                     sample_pct: quick_percent,
                     index_only,
+                    quick: changed_folders,
                 },
             )?;
         }

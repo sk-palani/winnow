@@ -307,7 +307,87 @@ pub fn push_disks_page(
 
     let page = scrolled_page("Disks", "disks", &header, &col);
     ctx.nav.push(&page);
+    watch_drives(&ctx, &page);
     refresh_list(&ctx);
+}
+
+/// Keep the page current while it is open: a drive plugged in or taken out
+/// changes the Plugged In list, the "Connected" banner and the search results'
+/// badges, which would otherwise stay as they were when the page opened.
+fn watch_drives(ctx: &Rc<Disks>, page: &adw::NavigationPage) {
+    let monitor = gio::VolumeMonitor::get();
+    let weak = Rc::downgrade(ctx);
+    let generation = Rc::new(Cell::new(0u64));
+    // What was plugged in at the last check, so events that change nothing
+    // (a drive reporting new free space, say) do not rebuild the page.
+    let known: Rc<RefCell<Option<Vec<String>>>> = Rc::new(RefCell::new(None));
+    let on_change = move || {
+        let Some(ctx) = weak.upgrade() else { return };
+        let id = generation.get() + 1;
+        generation.set(id);
+        let (generation, known) = (generation.clone(), known.clone());
+        glib::spawn_future_local(async move {
+            // udev and udisks are still setting a new drive up when the event
+            // arrives; several events for one drive collapse into one check.
+            glib::timeout_future(std::time::Duration::from_millis(700)).await;
+            if generation.get() != id {
+                return;
+            }
+            // In the sandbox this feeds the disk list `winnow-core` reads.
+            crate::volumes::refresh();
+            let now = gio::spawn_blocking(|| {
+                let mut v: Vec<String> = list_filesystems()
+                    .iter()
+                    .filter_map(|f| {
+                        let m = f.mountpoint.as_ref()?;
+                        Some(format!(
+                            "{}={}",
+                            f.identity.fs_uuid.as_deref().unwrap_or_default(),
+                            m.display()
+                        ))
+                    })
+                    .collect();
+                v.sort();
+                v
+            })
+            .await
+            .unwrap_or_default();
+            if generation.get() != id {
+                return;
+            }
+            let changed = known.borrow().as_ref() != Some(&now);
+            known.replace(Some(now));
+            if changed {
+                refresh_all(&ctx);
+            }
+        });
+    };
+    let ids = vec![
+        monitor.connect_mount_added({
+            let f = on_change.clone();
+            move |_, _| f()
+        }),
+        monitor.connect_mount_removed({
+            let f = on_change.clone();
+            move |_, _| f()
+        }),
+        monitor.connect_volume_added({
+            let f = on_change.clone();
+            move |_, _| f()
+        }),
+        monitor.connect_volume_removed({
+            let f = on_change;
+            move |_, _| f()
+        }),
+    ];
+    let ids = RefCell::new(Some(ids));
+    page.connect_destroy(move |_| {
+        if let Some(ids) = ids.borrow_mut().take() {
+            for id in ids {
+                monitor.disconnect(id);
+            }
+        }
+    });
 }
 
 fn scrolled_page(
@@ -531,6 +611,16 @@ fn apply_disks(
         });
     }
 
+    // By the name the user gave, not the drive model that starts the label. Last
+    // synced is on each row, and a list that reorders on every sync is hard to scan.
+    let by_name = |a: &(DiskSummary, RowInfo), b: &(DiskSummary, RowInfo)| {
+        short_name(&a.0.label)
+            .to_lowercase()
+            .cmp(&short_name(&b.0.label).to_lowercase())
+            .then_with(|| a.0.label.cmp(&b.0.label))
+    };
+    plugged.sort_by(by_name);
+    shelved.sort_by(by_name);
     let n_plugged = plugged.len();
     let mut shown = Vec::new();
     for (list, group, is_plugged) in [
@@ -610,8 +700,11 @@ async fn fill_details(ctx: &Rc<Disks>, generation: u64, mut shown: Vec<Shown>) {
             item.info.types = detail.types;
             item.info.mode = detail.mode;
             item.info.encrypted = detail.encrypted;
-            item.row
-                .set_subtitle(&disk_subtitle(&item.disk, &item.info));
+            item.row.set_tooltip_text(Some(&format!(
+                "{}\n{}",
+                item.disk.label,
+                disk_details(&item.disk, &item.info)
+            )));
         }
     }
     let _ = worker.await;
@@ -698,8 +791,57 @@ fn fill_summary(ctx: &Rc<Disks>, disks: &[DiskSummary], plugged: Option<usize>) 
     ctx.summary_note.set_text(&notes.join(" · "));
 }
 
-/// The three lines under a disk's name.
-fn disk_subtitle(disk: &DiskSummary, info: &RowInfo) -> String {
+/// The name the user gave the disk: a label reads "drive :: name".
+fn short_name(label: &str) -> &str {
+    label.rsplit_once(" :: ").map_or(label, |(_, name)| name)
+}
+
+/// The one line under a disk's name: which drive, how much is recorded, how stale.
+/// Everything else is in the row's tooltip and on the disk's own page.
+fn disk_subtitle(disk: &DiskSummary) -> String {
+    let drive = disk
+        .label
+        .split_once(" :: ")
+        .map(|(drive, _)| drive)
+        .unwrap_or_else(|| disk.identity.model.as_deref().unwrap_or_default());
+    // The serial tail "(0003)" only tells two identical drives apart.
+    let drive = match drive.rfind(" (") {
+        Some(i) if drive.ends_with(')') => &drive[..i],
+        _ => drive,
+    };
+    let mut parts = Vec::new();
+    if !drive.is_empty() {
+        parts.push(drive.to_string());
+    }
+    parts.push(format!("{} files", scan_view::group(disk.file_count)));
+    parts.push(format_bytes(disk.total_bytes));
+    parts.push(match disk.last_scanned {
+        Some(t) => format!("synced {}", ago(t)),
+        None => "never synced".into(),
+    });
+    parts.join(" · ")
+}
+
+/// "today", "yesterday", "6 days ago", "3 months ago": how stale matters more than
+/// the date here. The exact date is in the row's tooltip.
+fn ago(ts: i64) -> String {
+    ago_from(glib::real_time() / 1_000_000, ts)
+}
+
+fn ago_from(now: i64, ts: i64) -> String {
+    let days = (now - ts).max(0) / 86_400;
+    let plural = |n: i64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
+    match days {
+        0 => "today".into(),
+        1 => "yesterday".into(),
+        2..=59 => plural(days, "day"),
+        60..=729 => plural(days / 30, "month"),
+        _ => plural(days / 365, "year"),
+    }
+}
+
+/// The full account of a disk, shown when the pointer rests on its row.
+fn disk_details(disk: &DiskSummary, info: &RowInfo) -> String {
     // Line 1: what is recorded, against the size of the drive.
     let mut size = format_bytes(disk.total_bytes);
     if let Some(total) = info.fs_total {
@@ -765,10 +907,15 @@ fn disk_subtitle(disk: &DiskSummary, info: &RowInfo) -> String {
 fn disk_row(disk: &DiskSummary, info: &RowInfo, is_plugged: bool) -> adw::ActionRow {
     let row = adw::ActionRow::new();
     row.set_use_markup(false);
-    row.set_title(&disk.label);
+    row.set_title(short_name(&disk.label));
     row.set_activatable(true);
-    row.set_subtitle(&disk_subtitle(disk, info));
-    row.set_subtitle_lines(3);
+    row.set_subtitle(&disk_subtitle(disk));
+    row.set_subtitle_lines(1);
+    row.set_tooltip_text(Some(&format!(
+        "{}\n{}",
+        disk.label,
+        disk_details(disk, info)
+    )));
     let kind = gtk::Image::new();
     set_kind_icon(&kind, &disk.identity);
     row.add_prefix(&kind);
@@ -1162,15 +1309,29 @@ fn start_scan(
     identity: DiskIdentity,
     elevated: bool,
 ) {
-    queue::enqueue(ctx, label, mount, identity, elevated);
+    queue::enqueue(ctx, label, mount, identity, elevated, false);
+}
+
+/// Like `start_scan`, but only looks in folders whose date changed since the last sync.
+fn start_quick_scan(
+    ctx: &Rc<Disks>,
+    _ui: ProgressUi,
+    label: String,
+    mount: PathBuf,
+    identity: DiskIdentity,
+) {
+    queue::enqueue(ctx, label, mount, identity, false, true);
 }
 
 /// "“Name”: 12 new, 3 changed, 0 removed" for a finished sync.
 fn report_line(label: &str, report: &ScanReport) -> String {
     match report.state {
         winnow_core::RunState::Complete => format!(
-            "“{label}”: {} new, {} changed, {} removed",
-            report.stats.added, report.stats.modified, report.stats.removed
+            "“{label}”: {} new, {} changed, {} removed{}",
+            report.stats.added,
+            report.stats.modified,
+            report.stats.removed,
+            if report.quick { " (quick sync)" } else { "" }
         ),
         winnow_core::RunState::Cancelled => format!("Sync of “{label}” stopped"),
         winnow_core::RunState::Interrupted => format!(
@@ -1972,6 +2133,14 @@ fn actions_group(
     let identity = facts.disk.identity.clone();
 
     let uuid = identity.fs_uuid.clone();
+    let (qc, qu, ql, qi, qm, quuid) = (
+        ctx.clone(),
+        ui.clone(),
+        label.clone(),
+        identity.clone(),
+        mount.clone(),
+        uuid.clone(),
+    );
     let (c, u, l, i, m) = (
         ctx.clone(),
         ui.clone(),
@@ -1988,6 +2157,19 @@ fn actions_group(
             let (c, u, l, i) = (c.clone(), u.clone(), l.clone(), i.clone());
             with_mount(&c.clone(), m.clone(), uuid.clone(), move |mount| {
                 start_scan(&c, u, l, mount, i, false)
+            });
+        },
+    ));
+    group.add(&action_row(
+        "Quick Resync",
+        "Only looks in folders whose date changed: finds new, renamed and deleted files \
+         much faster on a big disk. It does not notice a file edited in place, and keeps \
+         the sizes of encrypted and left-out folders. Resync now and then.",
+        "Quick Resync",
+        move || {
+            let (c, u, l, i) = (qc.clone(), qu.clone(), ql.clone(), qi.clone());
+            with_mount(&qc.clone(), qm.clone(), quuid.clone(), move |mount| {
+                start_quick_scan(&c, u, l, mount, i)
             });
         },
     ));
@@ -2159,6 +2341,29 @@ fn with_mount(
             Err(_) => (ctx.toast)("Could not look for the disk"),
         }
     });
+}
+
+/// Where the catalogued disk with this file system UUID is mounted. A disk that is
+/// plugged in but not mounted is mounted first, as the file manager would, so the
+/// "plugged in" badge and the actions that open its folders agree.
+async fn mounted_path(uuid: String) -> Result<PathBuf, String> {
+    use winnow_core::MountPlan;
+    let plan = gio::spawn_blocking(move || match find_mount(&uuid) {
+        Some(m) => MountPlan::Use(m),
+        None => winnow_core::plan_mount(None, Some(&uuid), &list_filesystems()),
+    })
+    .await
+    .map_err(|_| "Could not look for the disk".to_string())?;
+    match plan {
+        MountPlan::Use(path) => Ok(path),
+        MountPlan::Mount(device) => mount_plugged_disk(device)
+            .await
+            .map_err(|e| format!("Could not mount the disk: {e}")),
+        MountPlan::NotPlugged => Err("The disk is not plugged in".into()),
+        MountPlan::Ask => {
+            Err("This disk cannot be told apart from others, so Winnow cannot find it".into())
+        }
+    }
 }
 
 /// Mount a plugged-in disk and return where it landed. Inside a Flatpak there is
@@ -2689,4 +2894,30 @@ fn drive_group(disk: &DiskSummary) -> adw::PreferencesGroup {
         }
     }
     group
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+
+    #[test]
+    fn staleness_reads_in_days_then_months() {
+        let day = 86_400;
+        assert_eq!(ago_from(10 * day, 10 * day), "today");
+        assert_eq!(ago_from(10 * day, 9 * day), "yesterday");
+        assert_eq!(ago_from(10 * day, 4 * day), "6 days ago");
+        assert_eq!(ago_from(200 * day, 20 * day), "6 months ago");
+        assert_eq!(ago_from(1000 * day, 0), "2 years ago");
+        // A clock that moved back never says "-1 days".
+        assert_eq!(ago_from(0, 5 * day), "today");
+    }
+
+    #[test]
+    fn name_is_the_part_after_the_drive() {
+        assert_eq!(
+            short_name("Seagate FireCuda HDD (0003) :: Se04.Media01"),
+            "Se04.Media01"
+        );
+        assert_eq!(short_name("Old.Disk"), "Old.Disk");
+    }
 }

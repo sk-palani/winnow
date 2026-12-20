@@ -75,6 +75,43 @@ fn warning_icon(tip: &str) -> gtk::Image {
     image
 }
 
+/// A button with an icon and a word. An icon alone on a flat button blends into a
+/// row; this one reads as a button at a glance. `tip` is the longer explanation.
+fn labelled_button(icon: &str, text: &str, tip: &str) -> gtk::Button {
+    let button = gtk::Button::new();
+    button.set_child(Some(
+        &adw::ButtonContent::builder()
+            .icon_name(icon)
+            .label(text)
+            .build(),
+    ));
+    button.set_valign(gtk::Align::Center);
+    button.set_tooltip_text(Some(tip));
+    button.update_property(&[gtk::accessible::Property::Label(tip)]);
+    button
+}
+
+/// The icon on a suggestion chip.
+fn suggestion_icon(what: Suggestion) -> &'static str {
+    match what {
+        Suggestion::LargeFiles => "text-x-generic-symbolic",
+        Suggestion::LargeFolders => "folder-symbolic",
+        // A grid: many small things packed together.
+        Suggestion::DenseFolders => "view-grid-symbolic",
+        Suggestion::Category(FileCategory::DiskImages) => "media-optical-symbolic",
+        Suggestion::Category(FileCategory::Videos) => "video-x-generic-symbolic",
+        Suggestion::Category(FileCategory::Photos) => "image-x-generic-symbolic",
+        Suggestion::Category(FileCategory::Audio) => "audio-x-generic-symbolic",
+        Suggestion::Category(FileCategory::Archives) => "package-x-generic-symbolic",
+        Suggestion::Category(FileCategory::Documents) => "x-office-document-symbolic",
+        Suggestion::Category(FileCategory::Other) => "text-x-generic-symbolic",
+        Suggestion::Duplicates => "edit-copy-symbolic",
+        Suggestion::EncryptedFolders => "channel-secure-symbolic",
+        Suggestion::EmptyFolders => "edit-clear-all-symbolic",
+        Suggestion::Unreadable => "dialog-warning-symbolic",
+    }
+}
+
 /// A symbolic icon for the kind of file, from its extension. These are themed-icon
 /// lookups the toolkit caches, so even a page of 300 rows costs next to nothing.
 pub(super) fn file_icon(path: &str) -> &'static str {
@@ -93,6 +130,7 @@ pub(super) fn file_icon(path: &str) -> &'static str {
 const SUGGESTIONS: &[(&str, Suggestion)] = &[
     ("Large Files", Suggestion::LargeFiles),
     ("Large Folders", Suggestion::LargeFolders),
+    ("Dense Folders", Suggestion::DenseFolders),
     (
         "Disk Images",
         Suggestion::Category(FileCategory::DiskImages),
@@ -126,10 +164,11 @@ impl Browse {
         crumb_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
         crumb_scroll.set_hexpand(true);
         crumb_scroll.set_child(Some(&crumbs));
-        let open_files = gtk::Button::from_icon_name("folder-open-symbolic");
-        open_files.add_css_class("flat");
-        open_files.set_tooltip_text(Some("Open this folder in Files (disk must be plugged in)"));
-        open_files.update_property(&[gtk::accessible::Property::Label("Open in Files")]);
+        let open_files = labelled_button(
+            "folder-open-symbolic",
+            "Open in Files",
+            "Open this folder in Files (disk must be plugged in)",
+        );
         let back = gtk::Button::from_icon_name("go-previous-symbolic");
         back.add_css_class("flat");
         back.set_tooltip_text(Some("Back (Alt+Left)"));
@@ -285,12 +324,21 @@ impl Browse {
         b.widget.add_controller(keys);
 
         for (name, what) in SUGGESTIONS {
-            let chip = gtk::Button::with_label(name);
+            let chip = gtk::Button::new();
+            chip.set_child(Some(
+                &adw::ButtonContent::builder()
+                    .icon_name(suggestion_icon(*what))
+                    .label(*name)
+                    .build(),
+            ));
             chip.add_css_class("pill");
             chip.add_css_class("caption");
             chip.set_tooltip_text(Some(match what {
                 Suggestion::LargeFiles => "The biggest files on this disk",
                 Suggestion::LargeFolders => "The folders holding the most data",
+                Suggestion::DenseFolders => {
+                    "Folders with a great many files directly inside. Preferences sets how many"
+                }
                 Suggestion::Category(_) => "Files of this type, biggest first",
                 Suggestion::Duplicates => "Files that have an identical copy on this disk",
                 Suggestion::EmptyFolders => "Folders with no files in them",
@@ -637,9 +685,14 @@ impl Browse {
             return;
         }
         let (tx, rx) = async_channel::bounded::<Result<Vec<DirEntry>, String>>(1);
+        // What counts as dense is the user's to set (Preferences).
+        let dense_from = crate::preferences_ui::load().dense_folder_files;
         gio::spawn_blocking(move || {
             let found = Catalog::open_default()
-                .and_then(|c| c.suggested(disk, what, 300))
+                .and_then(|c| match what {
+                    Suggestion::DenseFolders => c.dense_folders(disk, dense_from, 300),
+                    _ => c.suggested(disk, what, 300),
+                })
                 .map_err(|e| e.to_string());
             let _ = tx.send_blocking(found);
         });
@@ -688,11 +741,8 @@ impl Browse {
                     row.set_subtitle(file);
                 }
                 row.add_prefix(&gtk::Image::from_icon_name("folder-symbolic"));
-                let go = gtk::Button::from_icon_name("folder-open-symbolic");
-                go.add_css_class("flat");
-                go.set_valign(gtk::Align::Center);
-                go.set_tooltip_text(Some("Show in its folder"));
-                go.update_property(&[gtk::accessible::Property::Label("Show in its folder")]);
+                let go =
+                    labelled_button("folder-open-symbolic", "Show Folder", "Show in its folder");
                 row.add_suffix(&go);
                 row.set_activatable_widget(Some(&go));
                 self.attach_menu(&row, path, true);
@@ -743,8 +793,14 @@ impl Browse {
                 "Couldn't be read (permission denied or an I/O error)".to_string()
             } else if e.is_dir {
                 format!(
-                    "{} files · {}",
+                    "{} files{} · {}",
                     super::scan_view::group(e.files),
+                    // Counted in this folder alone, not everything below it.
+                    if what == Suggestion::DenseFolders {
+                        " in this folder"
+                    } else {
+                        ""
+                    },
                     format_bytes(e.size)
                 )
             } else {
@@ -776,20 +832,11 @@ impl Browse {
             }
             // Folders open; files jump to the folder that holds them.
             if e.encrypted.is_none() {
-                let go = gtk::Button::from_icon_name(if e.is_dir {
-                    "go-next-symbolic"
+                let go = if e.is_dir {
+                    labelled_button("folder-open-symbolic", "Open", "Open folder")
                 } else {
-                    "folder-open-symbolic"
-                });
-                go.add_css_class("flat");
-                go.set_valign(gtk::Align::Center);
-                let what_it_does = if e.is_dir {
-                    "Open folder"
-                } else {
-                    "Show in its folder"
+                    labelled_button("folder-open-symbolic", "Show Folder", "Show in its folder")
                 };
-                go.set_tooltip_text(Some(what_it_does));
-                go.update_property(&[gtk::accessible::Property::Label(what_it_does)]);
                 row.add_suffix(&go);
                 row.set_activatable_widget(Some(&go));
                 let (w, path, is_dir) = (self.clone(), e.path.clone(), e.is_dir);
@@ -850,11 +897,7 @@ impl Browse {
             ));
             row.set_subtitle_lines(0);
             row.add_prefix(&gtk::Image::from_icon_name(file_icon(&hit.path)));
-            let go = gtk::Button::from_icon_name("folder-open-symbolic");
-            go.add_css_class("flat");
-            go.set_valign(gtk::Align::Center);
-            go.set_tooltip_text(Some("Show in its folder"));
-            go.update_property(&[gtk::accessible::Property::Label("Show in its folder")]);
+            let go = labelled_button("folder-open-symbolic", "Show Folder", "Show in its folder");
             row.add_suffix(&go);
             row.set_activatable_widget(Some(&go));
             let (w, path) = (self.clone(), hit.path.clone());
@@ -981,15 +1024,22 @@ impl Browse {
     }
 
     fn open_in_files(&self) {
-        let Some(mount) = self.fs_uuid.as_deref().and_then(find_mount) else {
-            (self.toast)("The disk is not plugged in");
-            return;
+        let Some(uuid) = self.fs_uuid.clone() else {
+            return (self.toast)("This disk has no identity to look for");
         };
-        let path = mount.join(&*self.dir.borrow());
-        let uri = gio::File::for_path(&path).uri();
-        if let Err(e) = gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>) {
-            (self.toast)(&format!("Could not open Files: {e}"));
-        }
+        let (toast, dir) = (self.toast.clone(), self.dir.borrow().clone());
+        glib::spawn_future_local(async move {
+            let mount = match super::mounted_path(uuid).await {
+                Ok(m) => m,
+                Err(e) => return toast(&e),
+            };
+            let uri = gio::File::for_path(mount.join(&*dir)).uri();
+            if let Err(e) =
+                gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>)
+            {
+                toast(&format!("Could not open Files: {e}"));
+            }
+        });
     }
 }
 
@@ -1000,12 +1050,9 @@ pub(super) fn reveal_in_files(uuid: Option<String>, path: String, toast: super::
         return toast("This entry has no disk to open");
     };
     glib::spawn_future_local(async move {
-        let mount = gio::spawn_blocking(move || find_mount(&uuid))
-            .await
-            .ok()
-            .flatten();
-        let Some(mount) = mount else {
-            return toast("The disk is not plugged in");
+        let mount = match super::mounted_path(uuid).await {
+            Ok(m) => m,
+            Err(e) => return toast(&e),
         };
         let full = mount.join(&path);
         if !full.exists() {
