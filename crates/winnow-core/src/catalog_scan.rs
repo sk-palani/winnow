@@ -263,6 +263,9 @@ pub struct ScanReport {
     /// Read speed samples, one per ~5 s, in bytes/s.
     pub speed_samples: Vec<u64>,
     pub types: Vec<TypeStat>,
+    /// This was a quick sync: folders whose date had not changed were not looked at.
+    #[serde(default)]
+    pub quick: bool,
 }
 
 /// Live events from a running scan. Serializable so a scan can run in another
@@ -471,6 +474,7 @@ pub(crate) fn empty_report(state: RunState) -> ScanReport {
         issue_count: 0,
         speed_samples: Vec::new(),
         types: Vec::new(),
+        quick: false,
     }
 }
 
@@ -619,6 +623,7 @@ fn parent_of(rel: &str) -> &str {
 
 // ── the scan ────────────────────────────────────────────────────────────────
 
+#[derive(Clone)]
 struct FoundFile {
     rel: String,
     size: u64,
@@ -703,6 +708,9 @@ fn tree_size(dir: &Path, cancel: &AtomicBool) -> (u64, u64) {
 struct Known {
     size: u64,
     mtime_ns: i64,
+    /// Inode and link count, so a row is rewritten only when they changed.
+    ino: Option<i64>,
+    nlink: Option<i64>,
     hash: [u8; 32],
     has_phash: bool,
     /// How the stored fingerprint was made (see the `partial` column).
@@ -779,9 +787,19 @@ pub(crate) fn run_scan(
     let excludes = ExcludeSet::compile(&patterns)
         .map_err(|e| CatalogError::Io(std::io::Error::other(e.to_string())))?;
 
-    // 1. Walk.
+    // 1. Walk. A quick sync starts from what the catalog knows about the folders.
     emit(CatalogEvent::Stage(CatalogStage::Walking));
-    let Some(mut walked) = walk(root, options, &excludes, ctl, emit) else {
+    let prior = if options.quick {
+        Some(load_prior(conn, disk)?).filter(|p| !p.dirs.is_empty())
+    } else {
+        None
+    };
+    report.quick = prior.is_some();
+    let walked = match prior {
+        Some(prior) => quick_walk(root, options, &excludes, ctl, emit, &prior),
+        None => walk(root, options, &excludes, ctl, emit),
+    };
+    let Some(mut walked) = walked else {
         return finish_early(conn, run_id, report, RunState::Cancelled, None, emit);
     };
     walked.files.sort_by(|a, b| a.rel.cmp(&b.rel));
@@ -796,7 +814,10 @@ pub(crate) fn run_scan(
     } else {
         options.sample_pct as i64
     };
+    // Unchanged files whose row needs a touch (inode or link count moved) and the
+    // ones that need nothing at all: those rows are not written again.
     let mut unchanged: Vec<usize> = Vec::new();
+    let mut untouched = 0u64;
     let mut work: Vec<usize> = Vec::new();
     let (mut added, mut modified) = (0u64, 0u64);
     let mut changes: Vec<Change> = Vec::new();
@@ -815,8 +836,10 @@ pub(crate) fn run_scan(
                     work.push(i); // upgrade or redo a weaker fingerprint
                 } else if want_phash && is_image_path(Path::new(&f.rel)) && !k.has_phash {
                     work.push(i); // backfill the similar-image index
-                } else {
+                } else if k.ino != Some(f.ino as i64) || k.nlink != Some(f.nlink as i64) {
                     unchanged.push(i);
+                } else {
+                    untouched += 1;
                 }
             }
             Some(_) => {
@@ -854,12 +877,13 @@ pub(crate) fn run_scan(
         bytes: total_bytes,
         added,
         modified,
-        unchanged: unchanged.len() as u64,
+        unchanged: unchanged.len() as u64 + untouched,
         to_read_files: work.len() as u64,
         to_read_bytes,
     }));
 
-    // Unchanged files only need their bookkeeping refreshed (cheap, no reading).
+    // Unchanged files need no reading; a row is rewritten only if its inode or
+    // link count moved (a disk with a million unchanged files writes almost nothing).
     for chunk in unchanged.chunks(5000) {
         if ctl.cancel.load(Ordering::Relaxed) {
             break;
@@ -897,6 +921,8 @@ pub(crate) fn run_scan(
     };
     let mut issues = walked.issues.clone();
     let mut io_errors = 0u64;
+    // Files found by the walk that could not be read: left out of the catalog.
+    let mut read_failed: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut speed_samples: Vec<u64> = Vec::new();
     let mut active = Duration::ZERO;
     let mut vanished = false;
@@ -982,6 +1008,7 @@ pub(crate) fn run_scan(
                                     IssueKind::Unreadable
                                 };
                                 stats.unreadable += 1;
+                                read_failed.insert(rel.clone());
                                 let issue = ScanIssue {
                                     kind,
                                     path: rel,
@@ -1095,12 +1122,25 @@ pub(crate) fn run_scan(
     let types = type_stats(&walked.files);
 
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // Rows whose file the walk did not find. Compared by name, so unchanged rows
+    // never have to be rewritten just to be marked as seen.
     let stale: Vec<String> = {
-        let mut st = tx.prepare(
-            "SELECT path FROM files WHERE disk_id = ?1 AND (seen_run IS NULL OR seen_run != ?2)",
-        )?;
-        let rows = st.query_map(params![disk.0, run_id], |r| r.get::<_, String>(0))?;
-        rows.collect::<Result<_, _>>()?
+        let found: std::collections::HashSet<&str> = walked
+            .files
+            .iter()
+            .map(|f| f.rel.as_str())
+            .filter(|rel| !read_failed.contains(*rel))
+            .collect();
+        let mut st = tx.prepare("SELECT path FROM files WHERE disk_id = ?1")?;
+        let rows = st.query_map(params![disk.0], |r| r.get::<_, String>(0))?;
+        let mut gone = Vec::new();
+        for path in rows {
+            let path = path?;
+            if !found.contains(path.as_str()) {
+                gone.push(path);
+            }
+        }
+        gone
     };
     // DECISION: rows under a folder that could not be listed are kept, so a
     // permission problem never wipes part of a disk's shadow.
@@ -1239,7 +1279,7 @@ fn save_issues(
 
 fn load_known(conn: &Connection, disk: DiskId) -> Result<HashMap<String, Known>, CatalogError> {
     let mut stmt = conn.prepare(
-        "SELECT path, size, mtime_ns, hash, phash IS NOT NULL, partial
+        "SELECT path, size, mtime_ns, hash, phash IS NOT NULL, partial, ino, nlink
          FROM files WHERE disk_id = ?1",
     )?;
     let rows = stmt.query_map([disk.0], |r| {
@@ -1250,17 +1290,21 @@ fn load_known(conn: &Connection, disk: DiskId) -> Result<HashMap<String, Known>,
             r.get::<_, Vec<u8>>(3)?,
             r.get::<_, bool>(4)?,
             r.get::<_, i64>(5)?,
+            r.get::<_, Option<i64>>(6)?,
+            r.get::<_, Option<i64>>(7)?,
         ))
     })?;
     let mut known = HashMap::new();
     for row in rows {
-        let (path, size, mtime_ns, hash, has_phash, partial) = row?;
+        let (path, size, mtime_ns, hash, has_phash, partial, ino, nlink) = row?;
         if let Ok(hash) = <[u8; 32]>::try_from(hash.as_slice()) {
             known.insert(
                 path,
                 Known {
                     size,
                     mtime_ns,
+                    ino,
+                    nlink,
                     hash,
                     has_phash,
                     partial,
@@ -1614,6 +1658,360 @@ fn walk(
     Some(out)
 }
 
+// ── quick sync ──────────────────────────────────────────────────────────────
+
+/// A folder as the catalog last saw it.
+struct PriorDir {
+    mtime_ns: i64,
+    /// The encrypted-folder tool, for a folder that holds one.
+    vault: Option<&'static str>,
+    files: u64,
+    bytes: u64,
+}
+
+/// What the catalog holds about a disk's folders, to start a quick sync from.
+#[derive(Default)]
+struct Prior {
+    dirs: HashMap<String, PriorDir>,
+    /// Folder -> the folders listed directly inside it.
+    subdirs: HashMap<String, Vec<String>>,
+    /// Folder -> the folders directly inside it that were left out on purpose.
+    left_out: HashMap<String, Vec<LeftOut>>,
+    /// Folder -> the files directly inside it.
+    files: HashMap<String, Vec<FoundFile>>,
+    symlinks: HashMap<String, Vec<(String, String)>>,
+}
+
+/// Why a folder can be left out, as stored; anything else is not carried over.
+const LEFT_OUT_WHY: &[&str] = &["trash or system folder", "excluded by your rules"];
+
+fn load_prior(conn: &Connection, disk: DiskId) -> Result<Prior, CatalogError> {
+    let mut prior = Prior::default();
+    {
+        let mut st = conn.prepare(
+            "SELECT path, parent, mtime_ns, file_count, total_bytes, encrypted, left_out
+             FROM dirs WHERE disk_id = ?1",
+        )?;
+        let rows = st.query_map([disk.0], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        for row in rows {
+            let (path, parent, mtime_ns, files, bytes, encrypted, left_out) = row?;
+            if let Some(why) = left_out {
+                let (Some(parent), Some(why)) =
+                    (parent, LEFT_OUT_WHY.iter().find(|w| **w == why).copied())
+                else {
+                    continue;
+                };
+                prior.left_out.entry(parent).or_default().push(LeftOut {
+                    rel: path,
+                    why,
+                    files: files.max(0) as u64,
+                    bytes: bytes.max(0) as u64,
+                });
+                continue;
+            }
+            let vault = encrypted.and_then(|k| {
+                VAULT_MARKERS
+                    .iter()
+                    .map(|(_, kind)| *kind)
+                    .find(|m| *m == k)
+            });
+            if let Some(parent) = parent {
+                prior.subdirs.entry(parent).or_default().push(path.clone());
+            }
+            prior.dirs.insert(
+                path,
+                PriorDir {
+                    mtime_ns,
+                    vault,
+                    files: files.max(0) as u64,
+                    bytes: bytes.max(0) as u64,
+                },
+            );
+        }
+    }
+    {
+        let mut st = conn.prepare(
+            "SELECT path, dir, size, mtime_ns, ino, nlink FROM files WHERE disk_id = ?1",
+        )?;
+        let rows = st.query_map([disk.0], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (path, dir, size, mtime_ns, ino, nlink) = row?;
+            let dir = dir.unwrap_or_else(|| parent_of(&path).to_string());
+            prior.files.entry(dir).or_default().push(FoundFile {
+                rel: path,
+                size: size.max(0) as u64,
+                mtime_ns,
+                // A row from before inodes were kept gets rewritten with them.
+                ino: ino.unwrap_or(-1) as u64,
+                nlink: nlink.unwrap_or(-1) as u64,
+            });
+        }
+    }
+    {
+        let mut st = conn.prepare("SELECT path, target FROM symlinks WHERE disk_id = ?1")?;
+        let rows = st.query_map([disk.0], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (path, target) = row?;
+            let dir = parent_of(&path).to_string();
+            prior.symlinks.entry(dir).or_default().push((path, target));
+        }
+    }
+    Ok(prior)
+}
+
+/// What the walk has gathered, with the live counts the progress line shows.
+#[derive(Default)]
+struct Gathered {
+    out: Walked,
+    by_type: HashMap<FileCategory, (u64, u64)>,
+    dirs: u64,
+    files: u64,
+    bytes: u64,
+}
+
+impl Gathered {
+    fn add_file(&mut self, f: FoundFile) {
+        self.files += 1;
+        self.bytes += f.size;
+        let e = self.by_type.entry(FileCategory::of(&f.rel)).or_default();
+        e.0 += 1;
+        e.1 += f.size;
+        self.out.files.push(f);
+    }
+}
+
+/// A sync that only opens folders whose own modified date is not the one the
+/// catalog recorded. Adding, deleting or renaming a file changes its folder's date,
+/// so those are found; a file edited in place is not (its folder's date stays).
+/// A folder that is unchanged keeps the rows the catalog already has for it, and so
+/// do encrypted and left-out folders: they are not measured again.
+fn quick_walk(
+    root: &Path,
+    options: &CatalogScanOptions,
+    excludes: &ExcludeSet,
+    ctl: &CatalogScanHandle,
+    emit: &dyn Fn(CatalogEvent),
+    prior: &Prior,
+) -> Option<Walked> {
+    let root_dev = fs::metadata(root).ok()?.dev();
+    let cross = options.cross_filesystems;
+    let mut g = Gathered::default();
+    let mut skipped: Vec<ScanIssue> = Vec::new();
+    let mut stack = vec![String::new()];
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut current = String::new();
+
+    while let Some(rel) = stack.pop() {
+        if ctl.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        while ctl.pause.load(Ordering::Relaxed) && !ctl.cancel.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let abs = if rel.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(&rel)
+        };
+        // DECISION: the folder's date is read before the folder is listed, so a
+        // file added in between makes the next quick sync open it again instead
+        // of being missed.
+        let meta = match fs::symlink_metadata(&abs) {
+            Ok(m) => m,
+            Err(e) => {
+                g.out.unreadable_dirs.push(rel.clone());
+                g.out.issues.push(ScanIssue {
+                    kind: IssueKind::Unreadable,
+                    path: rel,
+                    message: e.to_string(),
+                });
+                continue;
+            }
+        };
+        if !cross && !rel.is_empty() && meta.dev() != root_dev {
+            skipped.push(ScanIssue {
+                kind: IssueKind::Skipped,
+                path: rel,
+                message: "Left out: another filesystem".into(),
+            });
+            continue;
+        }
+        let mtime = mtime_of(&meta);
+        g.dirs += 1;
+        current.clone_from(&rel);
+        g.out.dirs.push((rel.clone(), mtime));
+
+        // The folders found inside this one, to be looked at next (or left out).
+        let mut children: Vec<String> = Vec::new();
+        let unchanged = prior.dirs.get(&rel).filter(|d| d.mtime_ns == mtime);
+        if let Some(pd) = unchanged {
+            if let Some(kind) = pd.vault {
+                g.out.vaults.push(Vault {
+                    rel,
+                    kind,
+                    files: pd.files,
+                    bytes: pd.bytes,
+                });
+                continue;
+            }
+            for f in prior.files.get(&rel).into_iter().flatten() {
+                if !excludes.matches(Path::new(&f.rel)) {
+                    g.add_file(f.clone());
+                }
+            }
+            for (p, t) in prior.symlinks.get(&rel).into_iter().flatten() {
+                if !excludes.matches(Path::new(p)) {
+                    g.out.symlinks.push((p.clone(), t.clone()));
+                }
+            }
+            g.out
+                .left_out
+                .extend(prior.left_out.get(&rel).into_iter().flatten().cloned());
+            children.extend(prior.subdirs.get(&rel).into_iter().flatten().cloned());
+        } else {
+            let rd = match fs::read_dir(&abs) {
+                Ok(rd) => rd,
+                Err(e) => {
+                    g.out.unreadable_dirs.push(rel.clone());
+                    g.out.issues.push(ScanIssue {
+                        kind: IssueKind::Unreadable,
+                        path: rel,
+                        message: e.to_string(),
+                    });
+                    continue;
+                }
+            };
+            let entries: Vec<fs::DirEntry> = rd.flatten().collect();
+            let marker = entries.iter().find_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                VAULT_MARKERS
+                    .iter()
+                    .find(|(m, _)| *m == name && !is_dir)
+                    .map(|(_, kind)| *kind)
+            });
+            if let Some(kind) = marker {
+                let (files, bytes) = tree_size(&abs, &ctl.cancel);
+                g.out.vaults.push(Vault {
+                    rel,
+                    kind,
+                    files,
+                    bytes,
+                });
+                continue;
+            }
+            for e in entries {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let child = if rel.is_empty() {
+                    name
+                } else {
+                    format!("{rel}/{name}")
+                };
+                let Ok(ft) = e.file_type() else { continue };
+                if ft.is_dir() {
+                    children.push(child);
+                } else if excludes.matches(Path::new(&child)) {
+                    continue;
+                } else if ft.is_symlink() {
+                    if let Ok(target) = fs::read_link(e.path()) {
+                        g.out
+                            .symlinks
+                            .push((child, target.to_string_lossy().into_owned()));
+                    }
+                } else if ft.is_file() {
+                    match fs::symlink_metadata(e.path()) {
+                        Ok(m) => g.add_file(FoundFile {
+                            rel: child,
+                            size: m.len(),
+                            mtime_ns: mtime_of(&m),
+                            ino: m.ino(),
+                            nlink: m.nlink(),
+                        }),
+                        Err(_) => g.out.issues.push(ScanIssue {
+                            kind: IssueKind::Unreadable,
+                            path: child,
+                            message: "could not read file details".into(),
+                        }),
+                    }
+                }
+            }
+        }
+
+        // Each folder inside is looked at next, unless a rule leaves it out.
+        for child in children {
+            let path = Path::new(&child);
+            let why = if is_builtin_skip(path) {
+                Some("trash or system folder")
+            } else if excludes.matches(path) {
+                Some("excluded by your rules")
+            } else {
+                None
+            };
+            match why {
+                None => stack.push(child),
+                Some(why) => {
+                    let (files, bytes) = tree_size(&root.join(&child), &ctl.cancel);
+                    if skipped.len() < 500 {
+                        skipped.push(ScanIssue {
+                            kind: IssueKind::Skipped,
+                            path: child.clone(),
+                            message: format!("Left out: {why}"),
+                        });
+                    }
+                    g.out.left_out.push(LeftOut {
+                        rel: child,
+                        why,
+                        files,
+                        bytes,
+                    });
+                }
+            }
+        }
+        if last_emit.elapsed() >= Duration::from_millis(150) {
+            last_emit = Instant::now();
+            emit(CatalogEvent::Walk(WalkProgress {
+                dirs: g.dirs,
+                files: g.files,
+                bytes: g.bytes,
+                current: current.clone(),
+                types: live_types(&g.by_type),
+            }));
+        }
+    }
+    g.files += g.out.vaults.iter().map(|v| v.files).sum::<u64>();
+    g.bytes += g.out.vaults.iter().map(|v| v.bytes).sum::<u64>();
+    emit(CatalogEvent::Walk(WalkProgress {
+        dirs: g.dirs,
+        files: g.files,
+        bytes: g.bytes,
+        current,
+        types: live_types(&g.by_type),
+    }));
+    g.out.issues.extend(skipped);
+    Some(g.out)
+}
+
 fn live_types(by: &HashMap<FileCategory, (u64, u64)>) -> Vec<TypeStat> {
     FileCategory::ALL
         .into_iter()
@@ -1734,6 +2132,241 @@ mod tests {
         )
         .unwrap();
         (report, events.into_inner().unwrap())
+    }
+
+    /// Folder dates tick in coarse steps on some filesystems: wait one out.
+    fn tick() {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    fn sync(cat: &mut Catalog, id: DiskId, root: &Path, quick: bool) -> ScanReport {
+        let options = CatalogScanOptions {
+            quick,
+            ..CatalogScanOptions::default()
+        };
+        run_scan(
+            &mut cat.conn,
+            id,
+            root,
+            &options,
+            &CatalogScanHandle::default(),
+            &|_| {},
+        )
+        .unwrap()
+    }
+
+    fn size_of(cat: &Catalog, path: &str) -> Option<i64> {
+        cat.conn
+            .query_row("SELECT size FROM files WHERE path = ?1", [path], |r| {
+                r.get(0)
+            })
+            .ok()
+    }
+
+    #[test]
+    fn quick_sync_finds_new_renamed_and_deleted_files_but_not_edits_in_place() {
+        let (_d, disk, mut cat, id) = setup();
+        let root = disk.path();
+        for dir in ["a", "b", "c", "d/deep"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("a/keep.txt"), b"keep").unwrap();
+        fs::write(root.join("a/rename.txt"), b"rename").unwrap();
+        fs::write(root.join("b/gone.txt"), b"gone").unwrap();
+        fs::write(root.join("c/edit.txt"), b"before").unwrap();
+        fs::write(root.join("d/deep/x.txt"), b"x").unwrap();
+        let first = sync(&mut cat, id, root, false);
+        assert!(!first.quick);
+        tick();
+
+        fs::write(root.join("a/new.txt"), b"brand new").unwrap();
+        fs::rename(root.join("a/rename.txt"), root.join("a/renamed.txt")).unwrap();
+        fs::remove_file(root.join("b/gone.txt")).unwrap();
+        fs::write(root.join("c/edit.txt"), b"edited in place, longer").unwrap();
+        fs::remove_dir_all(root.join("d")).unwrap();
+        let quick = sync(&mut cat, id, root, true);
+        assert!(quick.quick);
+        // new.txt and renamed.txt are new; rename.txt, gone.txt and x.txt are gone.
+        assert_eq!(quick.stats.added, 2);
+        assert_eq!(quick.stats.removed, 3);
+        assert_eq!(quick.stats.modified, 0);
+        assert!(size_of(&cat, "a/new.txt").is_some());
+        assert!(size_of(&cat, "a/rename.txt").is_none());
+        assert!(size_of(&cat, "b/gone.txt").is_none());
+        assert!(size_of(&cat, "d/deep/x.txt").is_none());
+        // The known limit: an edit in place does not change its folder's date.
+        assert_eq!(size_of(&cat, "c/edit.txt"), Some(6));
+
+        // A normal sync catches it.
+        let full = sync(&mut cat, id, root, false);
+        assert!(!full.quick);
+        assert_eq!((full.stats.modified, full.stats.removed), (1, 0));
+        assert_eq!(size_of(&cat, "c/edit.txt"), Some(23));
+    }
+
+    #[test]
+    fn quick_sync_keeps_the_totals_a_normal_sync_would_give() {
+        let (_d, disk, mut cat, id) = setup();
+        let root = disk.path();
+        fs::create_dir_all(root.join("x/y")).unwrap();
+        fs::write(root.join("x/one.bin"), vec![1u8; 100]).unwrap();
+        fs::write(root.join("x/y/two.bin"), vec![2u8; 200]).unwrap();
+        fs::write(root.join("top.bin"), vec![3u8; 50]).unwrap();
+        sync(&mut cat, id, root, false);
+        tick();
+        fs::write(root.join("x/y/three.bin"), vec![4u8; 25]).unwrap();
+        let folders = |cat: &Catalog| -> Vec<(String, i64, i64)> {
+            let mut st = cat
+                .conn
+                .prepare("SELECT path, file_count, total_bytes FROM dirs ORDER BY path")
+                .unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let quick = sync(&mut cat, id, root, true);
+        assert_eq!((quick.stats.files, quick.stats.added), (4, 1));
+        let after_quick = folders(&cat);
+        sync(&mut cat, id, root, false);
+        assert_eq!(after_quick, folders(&cat));
+        assert_eq!(after_quick[0], (String::new(), 4, 375));
+    }
+
+    #[test]
+    fn quick_sync_does_not_measure_encrypted_folders_again() {
+        let (_d, disk, mut cat, id) = setup();
+        let root = disk.path();
+        fs::create_dir_all(root.join("vault/sub")).unwrap();
+        fs::write(root.join("vault/gocryptfs.conf"), b"{}").unwrap();
+        fs::write(root.join("vault/sub/blob"), vec![0u8; 1000]).unwrap();
+        fs::write(root.join("plain.txt"), b"plain").unwrap();
+        sync(&mut cat, id, root, false);
+        let vault_bytes = |cat: &Catalog| -> i64 {
+            cat.conn
+                .query_row(
+                    "SELECT total_bytes FROM dirs WHERE path = 'vault'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let before = vault_bytes(&cat);
+        tick();
+        // Deep inside: the vault folder's own date does not change.
+        fs::write(root.join("vault/sub/blob2"), vec![0u8; 500]).unwrap();
+        sync(&mut cat, id, root, true);
+        assert_eq!(vault_bytes(&cat), before);
+        // A normal sync measures it again.
+        sync(&mut cat, id, root, false);
+        assert_eq!(vault_bytes(&cat), before + 500);
+    }
+
+    #[test]
+    fn quick_sync_of_a_disk_never_synced_reads_everything() {
+        let (_d, disk, mut cat, id) = setup();
+        fs::create_dir_all(disk.path().join("p")).unwrap();
+        fs::write(disk.path().join("p/f.txt"), b"hello").unwrap();
+        let report = sync(&mut cat, id, disk.path(), true);
+        // Nothing to compare with, so it is a full walk and says so.
+        assert!(!report.quick);
+        assert_eq!(report.stats.files, 1);
+        assert!(size_of(&cat, "p/f.txt").is_some());
+    }
+
+    #[test]
+    fn cancelled_quick_sync_deletes_nothing() {
+        let (_d, disk, mut cat, id) = setup();
+        fs::write(disk.path().join("f.txt"), b"hello").unwrap();
+        sync(&mut cat, id, disk.path(), false);
+        tick();
+        fs::remove_file(disk.path().join("f.txt")).unwrap();
+        let ctl = CatalogScanHandle::default();
+        ctl.cancel();
+        let options = CatalogScanOptions {
+            quick: true,
+            ..CatalogScanOptions::default()
+        };
+        let report = run_scan(&mut cat.conn, id, disk.path(), &options, &ctl, &|_| {}).unwrap();
+        assert_eq!(report.state, RunState::Cancelled);
+        assert!(size_of(&cat, "f.txt").is_some());
+    }
+
+    #[test]
+    fn unchanged_rows_are_not_rewritten_but_a_moved_inode_is_refreshed() {
+        let (_d, disk, mut cat, id) = setup();
+        fs::write(disk.path().join("f.txt"), b"hello").unwrap();
+        sync(&mut cat, id, disk.path(), false);
+        // Make the stored row differ in what the walk would see (inode and links),
+        // and mark it so a rewrite shows.
+        cat.conn
+            .execute("UPDATE files SET ino = 1, nlink = 1, seen_run = -7", [])
+            .unwrap();
+        let report = sync(&mut cat, id, disk.path(), false);
+        assert_eq!((report.stats.added, report.stats.modified), (0, 0));
+        let (ino, seen): (i64, i64) = cat
+            .conn
+            .query_row("SELECT ino, seen_run FROM files", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_ne!(ino, 1, "the moved inode is saved again");
+        assert_ne!(seen, -7);
+        // Same inode now: the row is left alone.
+        cat.conn
+            .execute("UPDATE files SET seen_run = -7", [])
+            .unwrap();
+        sync(&mut cat, id, disk.path(), false);
+        let seen: i64 = cat
+            .conn
+            .query_row("SELECT seen_run FROM files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seen, -7, "an unchanged row is not written again");
+    }
+
+    #[test]
+    fn dense_folders_count_files_directly_inside_not_below() {
+        let (_d, disk, mut cat, id) = setup();
+        let root = disk.path();
+        for dir in ["photos", "mixed/sub", "small"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for n in 0..5 {
+            fs::write(root.join(format!("photos/p{n}.jpg")), vec![0u8; 10]).unwrap();
+        }
+        fs::write(root.join("mixed/one.txt"), b"1").unwrap();
+        for n in 0..6 {
+            fs::write(root.join(format!("mixed/sub/s{n}.txt")), vec![1u8; 4]).unwrap();
+        }
+        fs::write(root.join("small/a.txt"), b"a").unwrap();
+        fs::write(root.join("small/b.txt"), b"b").unwrap();
+        for n in 0..3 {
+            fs::write(root.join(format!("top{n}.txt")), b"t").unwrap();
+        }
+        sync(&mut cat, id, root, false);
+
+        let dense = cat.dense_folders(id, 5, 100).unwrap();
+        let listed: Vec<(&str, u64, u64)> = dense
+            .iter()
+            .map(|e| (e.path.as_str(), e.files, e.size))
+            .collect();
+        // Most files first. "mixed" holds 7 files in all but only 1 of its own.
+        assert_eq!(listed, vec![("mixed/sub", 6, 24), ("photos", 5, 50)]);
+        assert!(dense
+            .iter()
+            .all(|e| e.is_dir && e.name == e.path.rsplit('/').next().unwrap()));
+
+        // A lower bar lets in the small folder and the top of the disk.
+        let low = cat.dense_folders(id, 2, 100).unwrap();
+        let paths: Vec<&str> = low.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec!["mixed/sub", "photos", "", "small"]);
+        assert_eq!(low[2].name, "Top of disk");
+        // The limit is honoured, and the ready-made search uses the default bar.
+        assert_eq!(cat.dense_folders(id, 2, 1).unwrap().len(), 1);
+        assert!(cat
+            .suggested(id, crate::catalog::Suggestion::DenseFolders, 10)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

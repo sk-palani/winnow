@@ -422,6 +422,9 @@ pub struct DuplicateReport {
     pub total_wasted: u64,
 }
 
+/// How many files directly inside a folder make it "dense" until the user says otherwise.
+pub const DEFAULT_DENSE_FOLDER_FILES: u64 = 1000;
+
 /// A ready-made search over one disk's catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Suggestion {
@@ -433,6 +436,9 @@ pub enum Suggestion {
     Category(crate::catalog_scan::FileCategory),
     /// Files whose contents are identical to another file on the same disk.
     Duplicates,
+    /// Folders with a great many files directly inside them (not in subfolders),
+    /// most files first. The threshold is a preference; see [`Catalog::dense_folders`].
+    DenseFolders,
     /// Folders with no files anywhere below them.
     EmptyFolders,
     /// Vaults (EncFS, gocryptfs, …) that were sized but not scanned, biggest first.
@@ -522,6 +528,13 @@ pub struct CatalogScanOptions {
     /// even on slow disks with many small files. A later sync without this
     /// option fingerprints the files that were indexed this way.
     pub index_only: bool,
+    /// Quick sync: look only inside folders whose modified date changed since the
+    /// last sync. Finds new, renamed and deleted files fast, but not a file edited
+    /// in place (its folder's date does not change), and keeps the sizes recorded
+    /// for encrypted and left-out folders. Falls back to a full walk when the disk
+    /// has no earlier sync to compare with.
+    #[serde(default)]
+    pub quick: bool,
 }
 
 /// Left out of a disk's shadow unless you change the list: caches, version-control
@@ -1288,6 +1301,63 @@ impl Catalog {
     }
 
     /// Run a [`Suggestion`] on one disk: files and folders, most interesting first.
+    /// Folders that hold at least `min_files` files directly (files in subfolders do not
+    /// count: a folder of folders is not dense, a folder of 40,000 photos is), most files
+    /// first. `DirEntry::files` is that direct count and `size` what those files add up to.
+    pub fn dense_folders(
+        &self,
+        disk: DiskId,
+        min_files: u64,
+        limit: usize,
+    ) -> Result<Vec<DirEntry>, CatalogError> {
+        let limit = limit.min(i64::MAX as usize) as i64;
+        let min_files = min_files.min(i64::MAX as u64) as i64;
+        // Counting needs only the (disk, folder) index; sizes are fetched for the few
+        // folders that qualify, not for every file on the disk.
+        let found: Vec<(String, i64)> = {
+            let mut st = self.conn.prepare(
+                "SELECT dir, COUNT(*) AS n FROM files
+                 WHERE disk_id = ?1 AND dir IS NOT NULL
+                 GROUP BY dir HAVING n >= ?2
+                 ORDER BY n DESC, dir LIMIT ?3",
+            )?;
+            let rows = st.query_map(params![disk.0, min_files, limit], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let mut sizes = self
+            .conn
+            .prepare("SELECT COALESCE(SUM(size), 0) FROM files WHERE disk_id = ?1 AND dir = ?2")?;
+        let mut dates = self
+            .conn
+            .prepare("SELECT mtime_ns FROM dirs WHERE disk_id = ?1 AND path = ?2")?;
+        let mut out = Vec::with_capacity(found.len());
+        for (path, n) in found {
+            let size: i64 = sizes.query_row(params![disk.0, path], |r| r.get(0))?;
+            let mtime_ns: i64 = dates
+                .query_row(params![disk.0, path], |r| r.get(0))
+                .unwrap_or(0);
+            out.push(DirEntry {
+                name: if path.is_empty() {
+                    "Top of disk".to_string()
+                } else {
+                    path.rsplit('/').next().unwrap_or(&path).to_string()
+                },
+                path,
+                is_dir: true,
+                size: size.max(0) as u64,
+                files: n.max(0) as u64,
+                mtime_ns,
+                encrypted: None,
+                unreadable: 0,
+                blocked: false,
+                left_out: None,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn suggested(
         &self,
         disk: DiskId,
@@ -1342,6 +1412,9 @@ impl Catalog {
                 )?;
                 let rows = st.query_map(params![disk.0, limit], dir)?;
                 Ok(rows.collect::<Result<_, _>>()?)
+            }
+            Suggestion::DenseFolders => {
+                self.dense_folders(disk, DEFAULT_DENSE_FOLDER_FILES, limit as usize)
             }
             Suggestion::Unreadable => {
                 let paths = self.unreadable_paths(disk)?;
