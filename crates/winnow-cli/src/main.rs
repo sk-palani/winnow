@@ -134,6 +134,14 @@ enum CatalogCommand {
         /// renamed and deleted files fast, but not a file edited in place
         #[arg(long, default_value_t = false)]
         changed_folders: bool,
+        /// Rescan only this folder (path below the disk's root, e.g. `Photos/2024`), leaving
+        /// the rest of the disk's record as it is. Includes the folders below it
+        /// unless --no-subfolders is given
+        #[arg(long, value_name = "PATH", conflicts_with = "changed_folders")]
+        folder: Option<String>,
+        /// With --folder: read only that folder's own files, not the folders below it
+        #[arg(long, default_value_t = false, requires = "folder")]
+        no_subfolders: bool,
     },
     /// Show or change the patterns a disk is scanned with
     Excludes {
@@ -368,6 +376,7 @@ fn run_catalog(db: Option<PathBuf>, action: CatalogCommand) -> Result<()> {
                     sample_pct: quick_percent,
                     index_only,
                     quick: false,
+                    scope: None,
                 },
             )?;
         }
@@ -380,6 +389,8 @@ fn run_catalog(db: Option<PathBuf>, action: CatalogCommand) -> Result<()> {
             exclude,
             no_default_excludes,
             changed_folders,
+            folder,
+            no_subfolders,
         } => {
             let Some((id, identity)) = catalog.disk_by_label(&label)? else {
                 bail!("no catalogued disk named \"{label}\"");
@@ -401,6 +412,7 @@ fn run_catalog(db: Option<PathBuf>, action: CatalogCommand) -> Result<()> {
                 (None, false) => (stored_pct, stored_index),
             };
             eprintln!("Resyncing \"{label}\" from {} …", mount.display());
+            let mount_for_scope = mount.clone();
             run_cli_scan(
                 &catalog,
                 id,
@@ -412,6 +424,15 @@ fn run_catalog(db: Option<PathBuf>, action: CatalogCommand) -> Result<()> {
                     sample_pct: quick_percent,
                     index_only,
                     quick: changed_folders,
+                    scope: folder.map(|f| winnow_core::ScanScope {
+                        // A path inside the mount is taken as below the disk's root.
+                        folder: f
+                            .strip_prefix(mount_for_scope.to_string_lossy().as_ref())
+                            .unwrap_or(&f)
+                            .trim_matches('/')
+                            .to_string(),
+                        recursive: !no_subfolders,
+                    }),
                 },
             )?;
         }

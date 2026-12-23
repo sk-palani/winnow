@@ -20,6 +20,8 @@ use crate::util::format_bytes;
 const PAGE: usize = 300;
 
 type CanBackHook = Rc<dyn Fn(bool)>;
+/// Starts a rescan of one folder: (folder below the disk root, with the folders below it).
+type RescanHook = Rc<dyn Fn(String, bool)>;
 
 /// What the browser is showing. Back steps through the ones visited before.
 #[derive(Clone, PartialEq)]
@@ -46,6 +48,10 @@ pub(super) struct Browse {
     note: gtk::Label,
     more: gtk::Button,
     open_files: gtk::Button,
+    /// Read the folder being shown again, with or without the folders below it.
+    rescan: gtk::MenuButton,
+    /// Starts that rescan: (folder below the disk root, with subfolders).
+    rescan_hook: RefCell<Option<RescanHook>>,
     /// The suggested search being shown, with a way to leave it.
     active: gtk::Box,
     active_label: gtk::Label,
@@ -169,15 +175,42 @@ impl Browse {
             "Open in Files",
             "Open this folder in Files (disk must be plugged in)",
         );
+        let rescan = gtk::MenuButton::new();
+        rescan.set_child(Some(
+            &adw::ButtonContent::builder()
+                .icon_name("view-refresh-symbolic")
+                .label("Rescan")
+                .build(),
+        ));
+        rescan.set_valign(gtk::Align::Center);
+        rescan.set_tooltip_text(Some(
+            "Read this folder on the disk again, without syncing the whole disk (disk must be plugged in)",
+        ));
+        rescan.update_property(&[gtk::accessible::Property::Label("Rescan this folder")]);
+        let rescan_menu = gio::Menu::new();
+        rescan_menu.append(
+            Some("This Folder and Everything Below"),
+            Some("rescan.deep"),
+        );
+        rescan_menu.append(Some("This Folder Only"), Some("rescan.here"));
+        rescan.set_menu_model(Some(&rescan_menu));
         let back = gtk::Button::from_icon_name("go-previous-symbolic");
         back.add_css_class("flat");
         back.set_tooltip_text(Some("Back (Alt+Left)"));
         back.update_property(&[gtk::accessible::Property::Label("Back")]);
         back.set_sensitive(false);
-        let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        top.append(&back);
-        top.append(&crumb_scroll);
-        top.append(&open_files);
+        // The path gets a line to itself, so a long one is never squeezed by the
+        // buttons; they sit on the line below, at the right.
+        let path_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        path_row.append(&back);
+        path_row.append(&crumb_scroll);
+        let tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        tools.set_halign(gtk::Align::End);
+        tools.append(&rescan);
+        tools.append(&open_files);
+        let top = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        top.append(&path_row);
+        top.append(&tools);
 
         let search = gtk::SearchEntry::new();
         search.set_placeholder_text(Some("Search this disk (words, * and ? work)"));
@@ -268,6 +301,8 @@ impl Browse {
             note,
             more,
             open_files,
+            rescan,
+            rescan_hook: RefCell::new(None),
             active,
             active_label,
             groups,
@@ -292,6 +327,19 @@ impl Browse {
                 }
             });
         }
+
+        // The Rescan button works on the folder being shown.
+        let actions = gio::SimpleActionGroup::new();
+        for (name, recursive) in [("deep", true), ("here", false)] {
+            let a = gio::SimpleAction::new(name, None);
+            let w = b.clone();
+            a.connect_activate(move |_, _| {
+                let dir = w.dir.borrow().clone();
+                w.rescan_folder(&dir, recursive);
+            });
+            actions.add_action(&a);
+        }
+        b.rescan.insert_action_group("rescan", Some(&actions));
 
         let w = b.clone();
         b.back.connect_clicked(move |_| w.go_back());
@@ -400,6 +448,8 @@ impl Browse {
 
     fn apply(self: &Rc<Self>, view: View, focus: Option<String>) {
         *self.focus.borrow_mut() = focus;
+        // Rescan works on a folder: not while a suggested search is on show.
+        self.rescan.set_visible(matches!(view, View::Dir(_)));
         match view {
             View::Dir(dir) => {
                 self.search.set_text("");
@@ -428,6 +478,19 @@ impl Browse {
     #[cfg(feature = "elevated")]
     pub(super) fn set_admin_hook(&self, hook: Rc<dyn Fn()>) {
         *self.admin_hook.borrow_mut() = Some(hook);
+    }
+
+    /// Say what the Rescan button and the folder menus do: start a rescan of one folder.
+    pub(super) fn set_rescan_hook(&self, hook: RescanHook) {
+        *self.rescan_hook.borrow_mut() = Some(hook);
+    }
+
+    /// Read `folder` on the disk again (and the folders below it when `recursive`).
+    fn rescan_folder(&self, folder: &str, recursive: bool) {
+        match self.rescan_hook.borrow().clone() {
+            Some(hook) => hook(folder.to_string(), recursive),
+            None => (self.toast)("Rescan is not available here"),
+        }
     }
 
     /// Show or hide the administrator-access button.
@@ -536,7 +599,7 @@ impl Browse {
                 continue;
             }
             let row = self.entry_row(entry);
-            self.attach_menu(&row, &entry.path, false);
+            self.attach_menu_for(&row, &entry.path, false, entry.is_dir);
             if want.as_deref() == Some(entry.path.as_str()) {
                 focus_row = Some(row.clone());
             }
@@ -851,7 +914,7 @@ impl Browse {
                     }
                 });
             }
-            self.attach_menu(&row, &e.path, true);
+            self.attach_menu_for(&row, &e.path, true, e.is_dir);
             self.list.append(&row);
         }
         self.list.set_visible(!found.is_empty());
@@ -980,9 +1043,24 @@ impl Browse {
     /// Right-click menu for a row: show it in its folder here, open its containing
     /// folder in the file manager (disk plugged in), or copy its path.
     fn attach_menu(self: &Rc<Self>, row: &adw::ActionRow, path: &str, show_here: bool) {
+        self.attach_menu_for(row, path, show_here, false);
+    }
+
+    /// Like `attach_menu`; a folder row (`is_dir`) can also be rescanned.
+    fn attach_menu_for(
+        self: &Rc<Self>,
+        row: &adw::ActionRow,
+        path: &str,
+        show_here: bool,
+        is_dir: bool,
+    ) {
         let menu = gio::Menu::new();
         if show_here {
             menu.append(Some("Show in Its Folder"), Some("row.show"));
+        }
+        if is_dir {
+            menu.append(Some("Rescan Folder and Below"), Some("row.rescan_deep"));
+            menu.append(Some("Rescan This Folder Only"), Some("row.rescan_here"));
         }
         menu.append(Some("Open Containing Folder in Files"), Some("row.files"));
         menu.append(Some("Copy Path"), Some("row.copy"));
@@ -999,6 +1077,10 @@ impl Browse {
         add("files", Box::new(move || w.reveal_in_files(&p)));
         let (r, p) = (row.clone(), path.to_string());
         add("copy", Box::new(move || r.clipboard().set_text(&p)));
+        for (name, recursive) in [("rescan_deep", true), ("rescan_here", false)] {
+            let (w, p) = (self.clone(), path.to_string());
+            add(name, Box::new(move || w.rescan_folder(&p, recursive)));
+        }
         row.insert_action_group("row", Some(&actions));
 
         let popover = gtk::PopoverMenu::from_model(Some(&menu));

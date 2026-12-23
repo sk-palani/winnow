@@ -38,8 +38,8 @@ pub use cache::{CacheError, HashCache};
 pub use catalog::{
     detect_identity, find_mount, suggest_label, Catalog, CatalogError, CatalogScanOptions,
     CatalogScanStats, DirEntry, DirPage, DiskDuplicates, DiskId, DiskIdentity, DiskSummary,
-    DriveTech, DuplicateReport, MediaKind, SearchFilter, SearchHit, Suggestion, VerifyReport,
-    DEFAULT_CATALOG_EXCLUDES, DEFAULT_DENSE_FOLDER_FILES,
+    DriveTech, DuplicateReport, MediaKind, ScanScope, SearchFilter, SearchHit, Suggestion,
+    VerifyReport, DEFAULT_CATALOG_EXCLUDES, DEFAULT_DENSE_FOLDER_FILES,
 };
 pub use catalog_scan::{
     CatalogEvent, CatalogScanHandle, CatalogStage, Change, ChangeKind, FileCategory, IssueKind,

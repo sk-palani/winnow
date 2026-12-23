@@ -63,6 +63,7 @@ pub(super) fn enqueue(
     identity: DiskIdentity,
     elevated: bool,
     quick: bool,
+    scope: Option<winnow_core::ScanScope>,
 ) {
     if ctx.busy.get() {
         (ctx.toast)("Another disk job is still running");
@@ -79,6 +80,7 @@ pub(super) fn enqueue(
         // A quick sync is never run with administrator access: the helper that
         // does that walks the disk itself.
         quick: quick && !elevated,
+        scope: scope.filter(|_| !elevated),
         ..CatalogScanOptions::default()
     };
     let id = ctx.next_job.get();

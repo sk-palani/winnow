@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::catalog::{
     hash_stream, is_sampled, read_cost, unix_now, Catalog, CatalogError, CatalogScanOptions,
-    CatalogScanStats, DiskId,
+    CatalogScanStats, DiskId, ScanScope,
 };
 use crate::config::ExcludeSet;
 use crate::health::detect_drive_device;
@@ -266,6 +266,9 @@ pub struct ScanReport {
     /// This was a quick sync: folders whose date had not changed were not looked at.
     #[serde(default)]
     pub quick: bool,
+    /// Set when only one folder was rescanned: its path below the disk root ("" is the root).
+    #[serde(default)]
+    pub folder: Option<String>,
 }
 
 /// Live events from a running scan. Serializable so a scan can run in another
@@ -475,6 +478,7 @@ pub(crate) fn empty_report(state: RunState) -> ScanReport {
         speed_samples: Vec::new(),
         types: Vec::new(),
         quick: false,
+        folder: None,
     }
 }
 
@@ -759,6 +763,29 @@ pub(crate) fn run_scan(
     if !root.is_dir() {
         return Err(CatalogError::NotADirectory(root.to_path_buf()));
     }
+    // A folder rescan needs the catalog's record of the disk; check before a run is logged.
+    let scope = options.scope.as_ref().map(|s| ScanScope {
+        folder: s.folder.trim_matches('/').to_string(),
+        recursive: s.recursive,
+    });
+    let prior = if options.quick || scope.is_some() {
+        Some(load_prior(conn, disk)?).filter(|p| !p.dirs.is_empty())
+    } else {
+        None
+    };
+    if let Some(sc) = &scope {
+        let known = prior
+            .as_ref()
+            .is_some_and(|p| sc.folder.is_empty() || p.dirs.contains_key(&sc.folder));
+        if !known {
+            let why = if prior.is_none() {
+                "This disk has no earlier sync to rescan a folder in. Sync the whole disk first."
+            } else {
+                "That folder is not in the catalog. Rescan the folder above it."
+            };
+            return Err(CatalogError::Io(std::io::Error::other(why)));
+        }
+    }
     let started = unix_now();
     conn.execute(
         "INSERT INTO scan_runs (disk_id, started, state) VALUES (?1, ?2, 'running')",
@@ -787,16 +814,18 @@ pub(crate) fn run_scan(
     let excludes = ExcludeSet::compile(&patterns)
         .map_err(|e| CatalogError::Io(std::io::Error::other(e.to_string())))?;
 
-    // 1. Walk. A quick sync starts from what the catalog knows about the folders.
+    // 1. Walk. A quick sync or a folder rescan starts from what the catalog knows.
     emit(CatalogEvent::Stage(CatalogStage::Walking));
-    let prior = if options.quick {
-        Some(load_prior(conn, disk)?).filter(|p| !p.dirs.is_empty())
-    } else {
-        None
-    };
-    report.quick = prior.is_some();
-    let walked = match prior {
-        Some(prior) => quick_walk(root, options, &excludes, ctl, emit, &prior),
+    report.quick = options.quick && scope.is_none() && prior.is_some();
+    report.folder = scope.as_ref().map(|s| s.folder.clone());
+    let walked = match &prior {
+        Some(prior) => {
+            let options = CatalogScanOptions {
+                scope: scope.clone(),
+                ..options.clone()
+            };
+            walk_from_catalog(root, &options, &excludes, ctl, emit, prior)
+        }
         None => walk(root, options, &excludes, ctl, emit),
     };
     let Some(mut walked) = walked else {
@@ -1193,10 +1222,14 @@ pub(crate) fn run_scan(
             params![disk.0, unix_now(), json],
         )?;
     }
-    tx.execute(
-        "UPDATE disks SET last_scanned = ?2 WHERE id = ?1",
-        params![disk.0, unix_now()],
-    )?;
+    // DECISION: rescanning one folder does not make the disk "synced now": the rest of
+    // it is as old as it was, and the Disks list shows how stale a disk is.
+    if scope.as_ref().is_none_or(|s| s.folder.is_empty()) {
+        tx.execute(
+            "UPDATE disks SET last_scanned = ?2 WHERE id = ?1",
+            params![disk.0, unix_now()],
+        )?;
+    }
     tx.commit()?;
 
     stats.files = walked.files.len() as u64 - stats.unreadable.min(walked.files.len() as u64);
@@ -1801,12 +1834,54 @@ impl Gathered {
     }
 }
 
-/// A sync that only opens folders whose own modified date is not the one the
-/// catalog recorded. Adding, deleting or renaming a file changes its folder's date,
-/// so those are found; a file edited in place is not (its folder's date stays).
-/// A folder that is unchanged keeps the rows the catalog already has for it, and so
-/// do encrypted and left-out folders: they are not measured again.
-fn quick_walk(
+/// How the walk that starts from the catalog's own record visits one folder.
+#[derive(Clone, Copy, PartialEq)]
+enum Visit {
+    /// Quick sync: open it only if its date changed.
+    Quick,
+    /// Outside the folder being rescanned: keep exactly what the catalog has.
+    Frozen,
+    /// On the way down to the folder being rescanned: keep its own files and look
+    /// only toward the target.
+    Toward,
+    /// The folder being rescanned. With `deep`, every folder below it is read
+    /// again too; without, only this folder's own list is (folders already in the
+    /// catalog below it are kept, new ones are read).
+    Rescan { deep: bool },
+}
+
+/// `folder` is `target` or one of the folders above it.
+fn on_the_way_to(folder: &str, target: &str) -> bool {
+    folder == target || folder.is_empty() || target.starts_with(&format!("{folder}/"))
+}
+
+/// The folder one step further from `folder` toward `target` (below `folder`).
+fn next_toward(folder: &str, target: &str) -> String {
+    let rest = if folder.is_empty() {
+        target
+    } else {
+        &target[folder.len() + 1..]
+    };
+    let step = rest.split('/').next().unwrap_or(rest);
+    if folder.is_empty() {
+        step.to_string()
+    } else {
+        format!("{folder}/{step}")
+    }
+}
+
+/// A walk that starts from what the catalog knows, not from the disk:
+///
+/// * **Quick sync** opens only folders whose own modified date is not the one the
+///   catalog recorded. Adding, deleting or renaming a file changes its folder's date,
+///   so those are found; a file edited in place is not (its folder's date stays).
+///   Encrypted and left-out folders are not measured again.
+/// * **Folder rescan** (`options.scope`) reads one folder again, and the folders below
+///   it when asked, whatever their dates say. Everything outside is kept as the
+///   catalog has it, without even looking at the disk.
+///
+/// Folders that are kept keep the rows the catalog already has for them.
+fn walk_from_catalog(
     root: &Path,
     options: &CatalogScanOptions,
     excludes: &ExcludeSet,
@@ -1816,19 +1891,80 @@ fn quick_walk(
 ) -> Option<Walked> {
     let root_dev = fs::metadata(root).ok()?.dev();
     let cross = options.cross_filesystems;
+    let scope = options.scope.as_ref();
     let mut g = Gathered::default();
     let mut skipped: Vec<ScanIssue> = Vec::new();
-    let mut stack = vec![String::new()];
+    let first = match scope {
+        None => Visit::Quick,
+        Some(sc) if sc.folder.is_empty() => Visit::Rescan { deep: sc.recursive },
+        Some(_) => Visit::Toward,
+    };
+    let mut stack = vec![(String::new(), first)];
     let mut last_emit = Instant::now() - Duration::from_secs(1);
     let mut current = String::new();
 
-    while let Some(rel) = stack.pop() {
+    while let Some((rel, visit)) = stack.pop() {
         if ctl.cancel.load(Ordering::Relaxed) {
             return None;
         }
         while ctl.pause.load(Ordering::Relaxed) && !ctl.cancel.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(50));
         }
+        if last_emit.elapsed() >= Duration::from_millis(150) {
+            last_emit = Instant::now();
+            emit(CatalogEvent::Walk(WalkProgress {
+                dirs: g.dirs,
+                files: g.files,
+                bytes: g.bytes,
+                current: current.clone(),
+                types: live_types(&g.by_type),
+            }));
+        }
+
+        // Kept as the catalog has it: no look at the disk at all.
+        if matches!(visit, Visit::Frozen | Visit::Toward) {
+            let Some(pd) = prior.dirs.get(&rel) else {
+                continue;
+            };
+            g.dirs += 1;
+            current.clone_from(&rel);
+            g.out.dirs.push((rel.clone(), pd.mtime_ns));
+            if let Some(kind) = pd.vault {
+                g.out.vaults.push(Vault {
+                    rel,
+                    kind,
+                    files: pd.files,
+                    bytes: pd.bytes,
+                });
+                continue;
+            }
+            for f in prior.files.get(&rel).into_iter().flatten() {
+                g.add_file(f.clone());
+            }
+            g.out
+                .symlinks
+                .extend(prior.symlinks.get(&rel).into_iter().flatten().cloned());
+            g.out
+                .left_out
+                .extend(prior.left_out.get(&rel).into_iter().flatten().cloned());
+            let target = scope.map(|s| s.folder.as_str()).unwrap_or_default();
+            for c in prior.subdirs.get(&rel).into_iter().flatten() {
+                if visit == Visit::Toward && on_the_way_to(c, target) {
+                    continue;
+                }
+                stack.push((c.clone(), Visit::Frozen));
+            }
+            if visit == Visit::Toward {
+                let next = next_toward(&rel, target);
+                let v = match scope {
+                    Some(sc) if next == sc.folder => Visit::Rescan { deep: sc.recursive },
+                    _ => Visit::Toward,
+                };
+                stack.push((next, v));
+            }
+            continue;
+        }
+
         let abs = if rel.is_empty() {
             root.to_path_buf()
         } else {
@@ -1839,6 +1975,14 @@ fn quick_walk(
         // of being missed.
         let meta = match fs::symlink_metadata(&abs) {
             Ok(m) => m,
+            // A folder being rescanned that is gone from the disk has no entries:
+            // what the catalog held for it is dropped when the scan is saved.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && matches!(visit, Visit::Rescan { .. }) =>
+            {
+                continue;
+            }
             Err(e) => {
                 g.out.unreadable_dirs.push(rel.clone());
                 g.out.issues.push(ScanIssue {
@@ -1864,7 +2008,10 @@ fn quick_walk(
 
         // The folders found inside this one, to be looked at next (or left out).
         let mut children: Vec<String> = Vec::new();
-        let unchanged = prior.dirs.get(&rel).filter(|d| d.mtime_ns == mtime);
+        let unchanged = prior
+            .dirs
+            .get(&rel)
+            .filter(|d| visit == Visit::Quick && d.mtime_ns == mtime);
         if let Some(pd) = unchanged {
             if let Some(kind) = pd.vault {
                 g.out.vaults.push(Vault {
@@ -1969,7 +2116,17 @@ fn quick_walk(
                 None
             };
             match why {
-                None => stack.push(child),
+                None => {
+                    let next = match visit {
+                        Visit::Rescan { deep: false } if prior.dirs.contains_key(&child) => {
+                            Visit::Frozen
+                        }
+                        // A folder the catalog has never seen is read whole.
+                        Visit::Rescan { deep: false } => Visit::Rescan { deep: true },
+                        other => other,
+                    };
+                    stack.push((child, next));
+                }
                 Some(why) => {
                     let (files, bytes) = tree_size(&root.join(&child), &ctl.cancel);
                     if skipped.len() < 500 {
@@ -1987,16 +2144,6 @@ fn quick_walk(
                     });
                 }
             }
-        }
-        if last_emit.elapsed() >= Duration::from_millis(150) {
-            last_emit = Instant::now();
-            emit(CatalogEvent::Walk(WalkProgress {
-                dirs: g.dirs,
-                files: g.files,
-                bytes: g.bytes,
-                current: current.clone(),
-                types: live_types(&g.by_type),
-            }));
         }
     }
     g.files += g.out.vaults.iter().map(|v| v.files).sum::<u64>();
@@ -2367,6 +2514,206 @@ mod tests {
             .suggested(id, crate::catalog::Suggestion::DenseFolders, 10)
             .unwrap()
             .is_empty());
+    }
+
+    fn rescan(
+        cat: &mut Catalog,
+        id: DiskId,
+        root: &Path,
+        folder: &str,
+        recursive: bool,
+    ) -> Result<ScanReport, CatalogError> {
+        let options = CatalogScanOptions {
+            scope: Some(ScanScope {
+                folder: folder.to_string(),
+                recursive,
+            }),
+            ..CatalogScanOptions::default()
+        };
+        run_scan(
+            &mut cat.conn,
+            id,
+            root,
+            &options,
+            &CatalogScanHandle::default(),
+            &|_| {},
+        )
+    }
+
+    fn has(cat: &Catalog, path: &str) -> bool {
+        size_of(cat, path).is_some()
+    }
+
+    fn folder_row(cat: &Catalog, path: &str) -> Option<(i64, i64)> {
+        cat.conn
+            .query_row(
+                "SELECT file_count, total_bytes FROM dirs WHERE path = ?1",
+                [path],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()
+    }
+
+    fn photo_disk() -> (tempfile::TempDir, tempfile::TempDir, Catalog, DiskId) {
+        let (d, disk, mut cat, id) = setup();
+        let root = disk.path();
+        for dir in ["a/sub", "b", "vault/inner"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("a/x1.txt"), vec![0u8; 10]).unwrap();
+        fs::write(root.join("a/sub/y1.txt"), vec![0u8; 20]).unwrap();
+        fs::write(root.join("b/z1.txt"), vec![0u8; 30]).unwrap();
+        fs::write(root.join("vault/gocryptfs.conf"), b"{}").unwrap();
+        fs::write(root.join("vault/inner/blob"), vec![0u8; 1000]).unwrap();
+        std::os::unix::fs::symlink("b/z1.txt", root.join("a/link")).unwrap();
+        sync(&mut cat, id, root, false);
+        tick();
+        (d, disk, cat, id)
+    }
+
+    #[test]
+    fn rescanning_a_folder_finds_its_deletions_and_leaves_the_rest_alone() {
+        let (_d, disk, mut cat, id) = photo_disk();
+        let root = disk.path();
+        let vault_before = folder_row(&cat, "vault");
+        fs::remove_file(root.join("a/x1.txt")).unwrap();
+        fs::remove_file(root.join("a/sub/y1.txt")).unwrap();
+        // Changes outside the folder must not be picked up.
+        fs::write(root.join("b/new.txt"), b"new").unwrap();
+        fs::remove_file(root.join("b/z1.txt")).unwrap();
+        fs::write(root.join("vault/inner/more"), vec![0u8; 500]).unwrap();
+
+        cat.conn
+            .execute("UPDATE disks SET last_scanned = 1", [])
+            .unwrap();
+        let report = rescan(&mut cat, id, root, "a", true).unwrap();
+        let synced = |cat: &Catalog| -> i64 {
+            cat.conn
+                .query_row("SELECT last_scanned FROM disks", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(synced(&cat), 1, "a folder rescan is not a sync of the disk");
+        assert_eq!(report.folder.as_deref(), Some("a"));
+        assert!(!report.quick);
+        assert_eq!((report.stats.added, report.stats.removed), (0, 2));
+        assert!(!has(&cat, "a/x1.txt") && !has(&cat, "a/sub/y1.txt"));
+        // Outside "a": the old record stays, the new file is not noticed yet.
+        assert!(has(&cat, "b/z1.txt") && !has(&cat, "b/new.txt"));
+        assert_eq!(folder_row(&cat, "vault"), vault_before);
+        let link: Option<String> = cat
+            .conn
+            .query_row(
+                "SELECT target FROM symlinks WHERE path = 'a/link'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        assert_eq!(link.as_deref(), Some("b/z1.txt"));
+        // Folder totals follow, all the way up.
+        assert_eq!(folder_row(&cat, "a"), Some((0, 0)));
+        // b/z1.txt, and the two files inside the vault.
+        assert_eq!(folder_row(&cat, "").map(|r| r.0), Some(1 + 2));
+        // The vault is still marked as one.
+        let kind: Option<String> = cat
+            .conn
+            .query_row("SELECT encrypted FROM dirs WHERE path = 'vault'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(kind.as_deref(), Some("gocryptfs"));
+
+        // A normal sync then brings in everything else.
+        sync(&mut cat, id, root, false);
+        assert!(synced(&cat) > 1);
+        assert!(has(&cat, "b/new.txt") && !has(&cat, "b/z1.txt"));
+    }
+
+    #[test]
+    fn rescanning_without_subfolders_keeps_what_is_below() {
+        let (_d, disk, mut cat, id) = photo_disk();
+        let root = disk.path();
+        fs::remove_file(root.join("a/x1.txt")).unwrap();
+        fs::remove_file(root.join("a/sub/y1.txt")).unwrap();
+        fs::write(root.join("a/added.txt"), b"added").unwrap();
+        fs::create_dir_all(root.join("a/fresh")).unwrap();
+        fs::write(root.join("a/fresh/f.txt"), b"fresh").unwrap();
+
+        let report = rescan(&mut cat, id, root, "a", false).unwrap();
+        // The folder's own files are read again; a folder the catalog already has
+        // below it is left as it was; a folder it has never seen is read whole.
+        assert!(!has(&cat, "a/x1.txt") && has(&cat, "a/added.txt"));
+        assert!(
+            has(&cat, "a/sub/y1.txt"),
+            "an existing subfolder is not reread"
+        );
+        assert!(has(&cat, "a/fresh/f.txt"), "a new subfolder is read");
+        assert_eq!((report.stats.added, report.stats.removed), (2, 1));
+
+        // With subfolders it is caught up.
+        let deep = rescan(&mut cat, id, root, "a", true).unwrap();
+        assert_eq!(deep.stats.removed, 1);
+        assert!(!has(&cat, "a/sub/y1.txt"));
+    }
+
+    #[test]
+    fn rescanning_a_folder_sees_an_edit_in_place_that_quick_sync_misses() {
+        let (_d, disk, mut cat, id) = photo_disk();
+        let root = disk.path();
+        fs::write(root.join("a/sub/y1.txt"), vec![0u8; 99]).unwrap();
+        assert_eq!(sync(&mut cat, id, root, true).stats.modified, 0);
+        let report = rescan(&mut cat, id, root, "a/sub", false).unwrap();
+        assert_eq!(report.stats.modified, 1);
+        assert_eq!(size_of(&cat, "a/sub/y1.txt"), Some(99));
+    }
+
+    #[test]
+    fn rescanning_a_folder_that_is_gone_drops_its_record() {
+        let (_d, disk, mut cat, id) = photo_disk();
+        let root = disk.path();
+        fs::remove_dir_all(root.join("a")).unwrap();
+        let report = rescan(&mut cat, id, root, "a", true).unwrap();
+        assert_eq!(report.stats.removed, 2);
+        assert!(!has(&cat, "a/x1.txt") && !has(&cat, "a/sub/y1.txt"));
+        assert_eq!(folder_row(&cat, "a"), None);
+        assert_eq!(folder_row(&cat, "a/sub"), None);
+        assert!(has(&cat, "b/z1.txt"));
+        assert_eq!(folder_row(&cat, "b"), Some((1, 30)));
+    }
+
+    #[test]
+    fn a_folder_rescan_needs_an_earlier_sync_and_a_folder_the_catalog_knows() {
+        let (_d, disk, mut cat, id) = setup();
+        fs::create_dir_all(disk.path().join("p")).unwrap();
+        fs::write(disk.path().join("p/f.txt"), b"hello").unwrap();
+        assert!(rescan(&mut cat, id, disk.path(), "p", true).is_err());
+        sync(&mut cat, id, disk.path(), false);
+        assert!(rescan(&mut cat, id, disk.path(), "nope", true).is_err());
+        assert!(rescan(&mut cat, id, disk.path(), "p", true).is_ok());
+        // A failed request leaves no half-logged run behind.
+        let runs: i64 = cat
+            .conn
+            .query_row("SELECT COUNT(*) FROM scan_runs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(runs, 2);
+    }
+
+    #[test]
+    fn a_cancelled_folder_rescan_deletes_nothing() {
+        let (_d, disk, mut cat, id) = photo_disk();
+        let root = disk.path();
+        fs::remove_file(root.join("a/x1.txt")).unwrap();
+        let ctl = CatalogScanHandle::default();
+        ctl.cancel();
+        let options = CatalogScanOptions {
+            scope: Some(ScanScope {
+                folder: "a".into(),
+                recursive: true,
+            }),
+            ..CatalogScanOptions::default()
+        };
+        let report = run_scan(&mut cat.conn, id, root, &options, &ctl, &|_| {}).unwrap();
+        assert_eq!(report.state, RunState::Cancelled);
+        assert!(has(&cat, "a/x1.txt"));
     }
 
     #[test]
