@@ -535,6 +535,21 @@ pub struct CatalogScanOptions {
     /// has no earlier sync to compare with.
     #[serde(default)]
     pub quick: bool,
+    /// Rescan one folder only, leaving the rest of the disk's record as it is. Meant
+    /// for "I deleted a file there": it reads that folder again whatever its date says.
+    /// Needs an earlier sync of the whole disk. Takes the place of `quick`.
+    #[serde(default)]
+    pub scope: Option<ScanScope>,
+}
+
+/// One folder of a disk to rescan (see [`CatalogScanOptions::scope`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanScope {
+    /// Path below the disk root, `/`-separated ("" is the whole disk).
+    pub folder: String,
+    /// Read the folders below it again too; otherwise only this folder's own list
+    /// (folders already in the catalog below it are kept as they are).
+    pub recursive: bool,
 }
 
 /// Left out of a disk's shadow unless you change the list: caches, version-control

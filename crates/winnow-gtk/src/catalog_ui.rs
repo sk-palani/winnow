@@ -1309,7 +1309,21 @@ fn start_scan(
     identity: DiskIdentity,
     elevated: bool,
 ) {
-    queue::enqueue(ctx, label, mount, identity, elevated, false);
+    queue::enqueue(ctx, label, mount, identity, elevated, false, None);
+}
+
+/// Read one folder of a disk again (and the folders below it when `recursive`),
+/// leaving the rest of the disk's record as it is.
+fn start_folder_scan(
+    ctx: &Rc<Disks>,
+    label: String,
+    mount: PathBuf,
+    identity: DiskIdentity,
+    folder: String,
+    recursive: bool,
+) {
+    let scope = winnow_core::ScanScope { folder, recursive };
+    queue::enqueue(ctx, label, mount, identity, false, false, Some(scope));
 }
 
 /// Like `start_scan`, but only looks in folders whose date changed since the last sync.
@@ -1320,14 +1334,19 @@ fn start_quick_scan(
     mount: PathBuf,
     identity: DiskIdentity,
 ) {
-    queue::enqueue(ctx, label, mount, identity, false, true);
+    queue::enqueue(ctx, label, mount, identity, false, true, None);
 }
 
 /// "“Name”: 12 new, 3 changed, 0 removed" for a finished sync.
 fn report_line(label: &str, report: &ScanReport) -> String {
     match report.state {
         winnow_core::RunState::Complete => format!(
-            "“{label}”: {} new, {} changed, {} removed{}",
+            "“{label}”{}: {} new, {} changed, {} removed{}",
+            match report.folder.as_deref() {
+                Some("") => " (whole disk)".to_string(),
+                Some(f) => format!(", folder “{f}”"),
+                None => String::new(),
+            },
             report.stats.added,
             report.stats.modified,
             report.stats.removed,
@@ -1797,6 +1816,16 @@ fn push_detail(ctx: &Rc<Disks>, disk: DiskSummary, jump: Option<String>) {
         }
         home.set_visible(can_back);
     }));
+    {
+        let (c, l, i) = (ctx.clone(), disk.label.clone(), disk.identity.clone());
+        browse.set_rescan_hook(Rc::new(move |folder, recursive| {
+            let (c, l, i) = (c.clone(), l.clone(), i.clone());
+            let uuid = i.fs_uuid.clone();
+            with_mount(&c.clone(), None, uuid, move |mount| {
+                start_folder_scan(&c, l, mount, i, folder, recursive)
+            });
+        }));
+    }
     #[cfg(feature = "elevated")]
     {
         let (c, l, i) = (ctx.clone(), disk.label.clone(), disk.identity.clone());
