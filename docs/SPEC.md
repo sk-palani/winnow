@@ -123,7 +123,8 @@ Designs in `docs/screens/` (and `dark/`). Mockups may use a fixed accent; the ap
 
 | File | Screen | Notes |
 |---|---|---|
-| `1-welcome.svg` | Welcome | Trash + put back copy. Continue restores the last setup; Add Folders… extends it. Saved Sessions: Open / Delete. Recent Scans: Restore |
+| `0-home.svg` | Home (start screen) | Two cards: Disk Catalog (live status, the one suggested action) and Find Duplicates. Search across every disk. Plugged In Now with Browse and Sync. Saved Sessions and Recent Scans move here from Welcome |
+| `1-welcome.svg` | Find Duplicates start | Reached from the Find Duplicates card; Back returns to Home. Trash + put back copy. Continue restores the last setup; Add Folders… extends it. Saved Sessions: Open / Delete. Recent Scans: Restore |
 | `2-scan-setup.svg` | New scan | Folder roles, excludes (files + folders), Save Session…, Identical / Similar. Similarity scale only for Similar. Advanced Options = this scan, from Preferences |
 | `3-scanning.svg` | Progress | Results / Pause / Cancel. Review results so far. Unreadable → warning → screen 11 |
 | `4-results.svg` | Identical results | Needs-review count + badges. One search field. Kept reason badge. Hard links disabled across disks. Move to folder says originals leave. Matching-folders filter/section when folder groups exist |
@@ -140,7 +141,7 @@ Designs in `docs/screens/` (and `dark/`). Mockups may use a fixed accent; the ap
 | `14-disk-scanning.svg` | Disk scan (live) | Progress by bytes, speed, time left, current file, contents by type growing, problems as they happen. Pause / Stop keep what was saved |
 | `15-disk-synced.svg` | Sync result | New / changed / removed, what changed (first 20), read speed, space. Also shown for a stopped or interrupted sync |
 | `16-disk-detail.svg` | One disk: Manage tab | Fingerprinting mode, Left-Out Folders, Resync / Check Health / Verify, health and verification results |
-| `17-disk-browse.svg` | One disk: Browse tab | Suggested searches under the search box: Large Files, Large Folders, Disk Images, Videos, Photos, Archives, Documents, Duplicates (identical copies on the same disk), Encrypted Folders, Empty Folders. Works with the disk unplugged. Breadcrumbs, folders with totals, files in pages of 300, search inside the disk; picking a hit jumps to its folder. Open in Files when plugged in |
+| `17-disk-browse.svg` | One disk: Browse tab | Sort (A-Z, Z-A, Last / First Modified, Largest / Smallest First), Rescan this folder and Open in Files share the search line. Search and the suggested searches work inside the open folder and below it (heading names it): Large Files, Large Folders, Dense Folders, Disk Images, Videos, Photos, Archives, Documents, Duplicates (identical copies inside the folder), Encrypted Folders, Empty Folders, Unreadable. Works with the disk unplugged. Breadcrumbs, folders with totals, files in pages of 300, search inside the disk; picking a hit jumps to its folder. Open in Files when plugged in |
 | `18-disk-overview.svg` | One disk: Overview tab | Contents by type and shadow state. A fourth tab, Drive, holds model, serial and filesystem |
 
 Regenerate: `python3 docs/screens/make_screens.py` and `--dark`. Shortcuts and About use stock GNOME dialogs.

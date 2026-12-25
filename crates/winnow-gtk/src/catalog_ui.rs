@@ -25,10 +25,23 @@ use crate::util::format_bytes;
 
 mod browse;
 mod filters;
+mod home;
 mod picker;
 mod queue;
 mod scan_view;
 mod vault_ui;
+
+pub use home::build_home;
+
+/// Where the Disks page starts: at the top, or already doing something the Home
+/// screen asked for (searching, browsing a disk, or syncing it).
+#[derive(Debug, Clone)]
+pub enum StartAt {
+    Top,
+    Search(String),
+    Browse(String),
+    Sync(String),
+}
 
 /// Shows a toast in the main window.
 pub type Toast = Rc<dyn Fn(&str)>;
@@ -56,6 +69,8 @@ struct Disks {
     /// Preference: tick "read folders I cannot open" in the Add Disk window.
     #[cfg(feature = "elevated")]
     admin_default: bool,
+    /// What to do once the disk list is on screen (from the Home screen), once.
+    start: RefCell<Option<StartAt>>,
     search_gen: Cell<u64>,
     list_gen: Cell<u64>,
     /// Set to stop the search that is running when a newer one starts.
@@ -130,6 +145,7 @@ pub fn push_disks_page(
     parent: &gtk::Window,
     toast: Toast,
     find_duplicates: FindDuplicates,
+    start: StartAt,
 ) {
     let prefs = crate::preferences_ui::load();
     let ctx = Rc::new(Disks {
@@ -145,6 +161,10 @@ pub fn push_disks_page(
         mode: Cell::new(prefs.fingerprint.index()),
         #[cfg(feature = "elevated")]
         admin_default: prefs.admin_scan,
+        start: RefCell::new(match start {
+            StartAt::Top => None,
+            other => Some(other),
+        }),
         search_gen: Cell::new(0),
         list_gen: Cell::new(0),
         search_cancel: RefCell::new(Arc::new(AtomicBool::new(false))),
@@ -522,6 +542,37 @@ fn refresh_list(ctx: &Rc<Disks>) {
     });
 }
 
+/// Do what the Home screen asked for, now that the disks are known. Only once.
+fn run_start(ctx: &Rc<Disks>) {
+    let Some(start) = ctx.start.borrow_mut().take() else {
+        return;
+    };
+    let find = |label: &str| {
+        ctx.disks
+            .borrow()
+            .iter()
+            .find(|d| d.label == label)
+            .cloned()
+    };
+    match start {
+        StartAt::Top => {}
+        StartAt::Search(text) => ctx.search.set_text(&text),
+        StartAt::Browse(label) => match find(&label) {
+            Some(disk) => push_detail(ctx, disk, None),
+            None => (ctx.toast)("That disk is no longer in the catalog"),
+        },
+        StartAt::Sync(label) => match find(&label) {
+            Some(disk) => {
+                let (c, identity) = (ctx.clone(), disk.identity.clone());
+                with_mount(ctx, None, disk.identity.fs_uuid.clone(), move |mount| {
+                    queue::enqueue(&c, disk.label, mount, identity, false, false, None)
+                });
+            }
+            None => (ctx.toast)("That disk is no longer in the catalog"),
+        },
+    }
+}
+
 /// A row on the page and what it was built from, so its details can be filled in later.
 struct Shown {
     row: adw::ActionRow,
@@ -669,6 +720,7 @@ fn apply_disks(
     if let Some(b) = ctx.filter_box.borrow().as_ref() {
         b.set_visible(has);
     }
+    run_start(ctx);
     // Search results shown before the check finished get their badge now.
     run_search(ctx);
     shown
@@ -792,7 +844,7 @@ fn fill_summary(ctx: &Rc<Disks>, disks: &[DiskSummary], plugged: Option<usize>) 
 }
 
 /// The name the user gave the disk: a label reads "drive :: name".
-fn short_name(label: &str) -> &str {
+pub(crate) fn short_name(label: &str) -> &str {
     label.rsplit_once(" :: ").map_or(label, |(_, name)| name)
 }
 
@@ -1636,7 +1688,11 @@ fn find_duplicates_of(ctx: &Rc<Disks>, hash: &str) {
                             .iter()
                             .find(|(l, _)| *l == hit.disk)
                             .and_then(|(_, u)| u.as_deref())
-                            .and_then(find_mount)
+                            .and_then(|u| {
+                                // A folder catalogued below its mount keeps paths relative to it.
+                                let rel = cat.root_rel_for_uuid(u).unwrap_or_default();
+                                find_mount(u).map(|m| m.join(rel))
+                            })
                     })
                     .clone();
                 let Some(mount) = mount else { continue };

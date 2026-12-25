@@ -493,6 +493,7 @@ mod imp {
 
             obj.restore_last_session();
 
+            let home = obj.build_home_page();
             let welcome = obj.build_welcome_page();
             let setup = obj.build_setup_page();
             let scanning = obj.build_scanning_page();
@@ -502,6 +503,7 @@ mod imp {
 
             // First add() becomes the visible root. Later pages stay registered
             // until push_by_tag(), so they are not already on the stack.
+            self.nav.add(&home);
             self.nav.add(&welcome);
             self.nav.add(&setup);
             self.nav.add(&scanning);
@@ -845,13 +847,35 @@ impl WinnowWindow {
         self.imp().toast_overlay.add_toast(adw::Toast::new(title));
     }
 
-    fn open_disks(&self) {
+    /// Back to the Find Duplicates start page, or to Home when this visit did not come
+    /// through it (the Disks page can open the setup directly).
+    fn pop_to_start(&self) {
+        let nav = &self.imp().nav;
+        if !nav.pop_to_tag("welcome") {
+            nav.pop_to_tag("home");
+        }
+    }
+
+    /// The start screen. Its buttons open the Disks page (already searching, browsing
+    /// or syncing) or the duplicate finder's start page.
+    fn build_home_page(&self) -> adw::NavigationPage {
+        let imp = self.imp();
+        let win = self.clone();
+        let open: std::rc::Rc<dyn Fn(crate::catalog_ui::StartAt)> =
+            std::rc::Rc::new(move |start| win.open_disks(start));
+        let win = self.clone();
+        let find: std::rc::Rc<dyn Fn()> =
+            std::rc::Rc::new(move || win.imp().nav.push_by_tag("welcome"));
+        crate::catalog_ui::build_home(&imp.saved_list, &imp.recent_list, open, find)
+    }
+
+    fn open_disks(&self, start: crate::catalog_ui::StartAt) {
         let win = self.clone();
         let toast: crate::catalog_ui::Toast = std::rc::Rc::new(move |msg| win.toast(msg));
         let win = self.clone();
         let find: crate::catalog_ui::FindDuplicates =
             std::rc::Rc::new(move |folders| win.open_setup_with_folders(folders));
-        crate::catalog_ui::push_disks_page(&self.imp().nav, self.upcast_ref(), toast, find);
+        crate::catalog_ui::push_disks_page(&self.imp().nav, self.upcast_ref(), toast, find, start);
     }
 
     /// Duplicate finder setup (identical files) with exactly these folders to scan.
@@ -881,13 +905,6 @@ impl WinnowWindow {
         let imp = self.imp();
         let toolbar = adw::ToolbarView::new();
         let header = adw::HeaderBar::new();
-        let disks_btn = gtk::Button::with_label("Disks");
-        disks_btn.set_tooltip_text(Some(
-            "Catalog your disks, check their health and find where copies live",
-        ));
-        let win = self.clone();
-        disks_btn.connect_clicked(move |_| win.open_disks());
-        header.pack_start(&disks_btn);
         let menu = gio::Menu::new();
         menu.append(Some("Preferences"), Some("win.preferences"));
         let menu_btn = gtk::MenuButton::new();
@@ -954,38 +971,13 @@ impl WinnowWindow {
         hero.append(&imp.continue_hint);
         hero.append(&imp.add_folders_btn);
 
-        let saved_label = gtk::Label::new(Some("Saved Sessions"));
-        saved_label.add_css_class("heading");
-        saved_label.set_halign(gtk::Align::Start);
-        saved_label.set_margin_top(12);
-        let saved_hint = gtk::Label::new(Some(
-            "Open a setup you reuse — folders, roles and exclude patterns.",
-        ));
-        saved_hint.add_css_class("dim-label");
-        saved_hint.set_halign(gtk::Align::Start);
-        saved_hint.set_wrap(true);
+        // The saved sessions and recent scans live on the Home page.
         imp.saved_list.add_css_class("boxed-list");
         imp.saved_list.set_selection_mode(gtk::SelectionMode::None);
-
-        let recent_label = gtk::Label::new(Some("Recent Scans"));
-        recent_label.add_css_class("heading");
-        recent_label.set_halign(gtk::Align::Start);
-        recent_label.set_margin_top(8);
-        let recent_hint = gtk::Label::new(Some("Restore puts files back from the Trash."));
-        recent_hint.add_css_class("dim-label");
-        recent_hint.set_halign(gtk::Align::Start);
-        recent_hint.set_wrap(true);
-
         imp.recent_list.add_css_class("boxed-list");
         imp.recent_list.set_selection_mode(gtk::SelectionMode::None);
 
         col.append(&hero);
-        col.append(&saved_label);
-        col.append(&saved_hint);
-        col.append(&imp.saved_list);
-        col.append(&recent_label);
-        col.append(&recent_hint);
-        col.append(&imp.recent_list);
         clamp.set_hexpand(true);
         clamp.set_child(Some(&col));
 
@@ -998,7 +990,7 @@ impl WinnowWindow {
 
         adw::NavigationPage::builder()
             .child(&toolbar)
-            .title("Winnow")
+            .title("Find Duplicates")
             .tag("welcome")
             .build()
     }
@@ -1285,7 +1277,7 @@ impl WinnowWindow {
         home.set_tooltip_text(Some("Home"));
         let win = self.clone();
         home.connect_clicked(move |_| {
-            win.imp().nav.pop_to_tag("welcome");
+            win.pop_to_start();
             win.refresh_saved_sessions();
             win.refresh_recent();
         });
@@ -1487,7 +1479,7 @@ impl WinnowWindow {
         home_empty.add_css_class("suggested-action");
         let win = self.clone();
         home_empty.connect_clicked(move |_| {
-            win.imp().nav.pop_to_tag("welcome");
+            win.pop_to_start();
             win.refresh_saved_sessions();
             win.refresh_recent();
         });
@@ -1536,7 +1528,7 @@ impl WinnowWindow {
         home.set_tooltip_text(Some("Home"));
         let win = self.clone();
         home.connect_clicked(move |_| {
-            win.imp().nav.pop_to_tag("welcome");
+            win.pop_to_start();
             win.refresh_saved_sessions();
             win.refresh_recent();
         });
@@ -1663,7 +1655,7 @@ impl WinnowWindow {
         home_empty.add_css_class("suggested-action");
         let win = self.clone();
         home_empty.connect_clicked(move |_| {
-            win.imp().nav.pop_to_tag("welcome");
+            win.pop_to_start();
             win.refresh_saved_sessions();
             win.refresh_recent();
         });
@@ -2766,7 +2758,7 @@ impl WinnowWindow {
                 if has_groups {
                     self.show_results_page();
                 } else {
-                    imp.nav.pop_to_tag("welcome");
+                    self.pop_to_start();
                 }
             }
         }
