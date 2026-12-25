@@ -410,11 +410,84 @@ def save(name, title, desc, body):
 
 
 # =====================================================================
+# 0. Home (the start screen)
+# =====================================================================
+def home():
+    b = [R(0, 0, W, H, fill=C['window'])]
+    b.append(header(0, W, 'Winnow', right=[('icon', 'menu')], close=True))
+    X0, CW = 260, 680
+    # Two entry points, side by side, with live status. Open Catalog is the one suggested action.
+    cw_ = (CW - 16) / 2
+    cards = []
+    for i, (ic_, title, lines, btn, style) in enumerate([
+            ('drive', 'Disk Catalog',
+             [('5 disks · 1.8 TB recorded · 1,231,640 files', None),
+              ('2 plugged in · 1 not fully synced', 'warning')], 'Open Catalog', 'suggested'),
+            ('copy', 'Find Duplicates',
+             [('Identical files and similar photos', None),
+              ('Choose folders, review the groups, move extras to the Trash', 'dim')], 'Start', 'neutral')]):
+        x = X0 + i * (cw_ + 16)
+        cards.append(card(x, 70, cw_, 170))
+        cards.append(R(x + 20, 90, 44, 44, 22, fill=C['accent_tint']) + icon(ic_, x + 31, 101, 22, C['accent_fg'], 1.6))
+        cards.append(T(x + 76, 118, title, 18, 800))
+        for n, (line, kind) in enumerate(lines):
+            col = C['warning'] if kind == 'warning' else C['dim']
+            cards.append(T(x + 20, 158 + n * 20, line, 13, 400, col))
+        bw = tw(btn, 14, 600) + 36
+        cards.append(pill(x + 20, 190, bw, 36, btn, style, None, 14, 8))
+    b.append(G('entry-cards', *cards))
+    b.append(G('search', R(X0, 258, CW, 40, 9, fill=C['entry']), icon('search', X0 + 14, 270, 16, C['dim'], 1.7),
+               T(X0 + 42, 284, 'Search every disk by name, or paste a hash to find all copies', 15, 400, C['dim'])))
+    # Disks that can be used right now.
+    y = 330
+    b.append(T(X0, y, 'Plugged In Now', 15, 700))
+    rows = [(DISK, '914 GB · synced 13 Dec 2026 · Healthy', 'drive'),
+            ('Pixel 8 SD', '59 GB · synced 14 Dec 2026', 'sdcard')]
+    d = [card(X0, y + 14, CW, len(rows) * 64)]
+    for i, (t_, sub, ic_) in enumerate(rows):
+        ry = y + 14 + i * 64
+        if i:
+            d.append(sep(X0, X0 + CW, ry))
+        d.append(disk_prefix(X0 + 14, ry + 12, ic_))
+        d.append(T(X0 + 68, ry + 28, t_, 14.5, 700))
+        d.append(T(X0 + 68, ry + 47, sub, 12.5, 400, C['dim']))
+        d.append(pill(X0 + CW - 178, ry + 15, 76, 34, 'Browse', 'neutral', None, 13.5, 7))
+        d.append(pill(X0 + CW - 94, ry + 15, 78, 34, 'Sync', 'neutral', None, 13.5, 7))
+    b.append(G('plugged-in', *d))
+    d2 = [T(X0, y + 14 + len(rows) * 64 + 22, 'All disks, their health and verification are in the catalog.', 12.5, 400, C['dim'])]
+    b.append(G('catalog-hint', *d2))
+    # Reusable setups and the journal of past scans.
+    y = 520
+    b.append(T(X0, y, 'Saved Sessions', 15, 700))
+    ss = [card(X0, y + 14, CW, 64), icon('folder', X0 + 18, y + 36, 16, C['dim'], 1.7),
+          T(X0 + 48, y + 38, 'Photo drives', 15), T(X0 + 48, y + 58, '3 folders · Keep on Pictures · Similar', 13, 400, C['dim']),
+          pill(X0 + CW - 120, y + 29, 72, 34, 'Open', 'neutral', None, 13.5, 8),
+          icon('trash', X0 + CW - 34, y + 38, 16, C['dim'], 1.6)]
+    b.append(G('saved-sessions', *ss))
+    y = 628
+    b.append(T(X0, y, 'Recent Scans', 15, 700))
+    rs = [card(X0, y + 14, CW, 128)]
+    for i, (t_, sub, btn) in enumerate([('Pictures, Downloads', 'Identical · 2.1 GB in the Trash', 'Restore'),
+                                         ('Pictures', 'Similar images · 38 photos in the Trash', 'Restore')]):
+        ry = y + 14 + i * 64
+        if i:
+            rs.append(sep(X0, X0 + CW, ry))
+        rs.append(icon('history', X0 + 18, ry + 24, 16, C['dim'], 1.7))
+        rs.append(T(X0 + 48, ry + 28, t_, 15))
+        rs.append(T(X0 + 48, ry + 48, sub, 13, 400, C['dim']))
+        rs.append(pill(X0 + CW - 100, ry + 15, 84, 34, btn, 'neutral', None, 13.5, 8))
+    b.append(G('recent-scans', *rs))
+    save('0-home.svg', 'Winnow — Home',
+         'Screen 0: Home, the start screen. Two cards: Disk Catalog (live status, the suggested action) and Find Duplicates (opens screen 1). A search across every disk, the disks that are plugged in now with Browse and Sync, then Saved Sessions and Recent Scans.',
+         '\n'.join(b))
+
+
+# =====================================================================
 # 1. Welcome
 # =====================================================================
 def welcome_body():
     b = [R(0, 0, W, H, fill=C['window'])]
-    b.append(header(0, W, 'Winnow', left=[('icon', 'plus')], right=[('icon', 'menu')], close=True))
+    b.append(header(0, W, 'Winnow', left=[('icon', 'back')], right=[('icon', 'menu')], close=True))
     # status page illustration
     ill = [R(540, 160, 92, 116, 12, fill=C['ill_back']),
            R(568, 184, 92, 116, 12, fill=C['ill_doc'], stroke=C['ill_stroke'], sw=3)]
@@ -462,7 +535,7 @@ def welcome_body():
 
 def welcome():
     save('1-welcome.svg', 'Winnow — Welcome',
-         'Screen 1: Welcome. Continue restores the last folders and scan settings; Add Folders starts or extends a setup.',
+         'Screen 1: Find Duplicates start page, reached from the Find Duplicates card on Home (0); Back returns to Home. Continue restores the last folders and scan settings; Add Folders starts or extends a setup.',
          '\n'.join(welcome_body()))
 
 
@@ -1529,18 +1602,29 @@ def disk_browse():
     b.append(T(X0, 76, 'Not connected. You can still browse and search what is on it.', 13, 400, C['dim']))
     b.append(G('breadcrumbs', T(X0, 112, 'Se04.Media01', 14, 600, C['accent_fg']), T(X0 + 104, 112, '›', 14, 400, C['dim']),
                T(X0 + 122, 112, 'Photos', 14, 600, C['accent_fg']), T(X0 + 176, 112, '›', 14, 400, C['dim']),
-               T(X0 + 194, 112, 'Goa 2019', 14, 800),
-               icon('folder', X0 + CW - 20, 98, 16, C['dim'], 1.6)))
-    b.append(G('search', R(X0, 128, CW, 40, 9, fill=C['entry']), icon('search', X0 + 14, 140, 16, C['dim'], 1.7),
-               T(X0 + 42, 154, 'Search this disk by name', 15, 400, C['dim'])))
+               T(X0 + 194, 112, 'Goa 2019', 14, 800)))
+    # Search, Sort, Rescan and Open in Files share one line, as in the file manager.
+    tools = [('sort', 'Sort'), ('refresh', 'Rescan')]
+    tx_ = X0 + CW
+    parts_ = []
+    ow = tw('Open in Files', 13.5, 600) + 52
+    tx_ -= ow
+    parts_.append(pill(tx_, 130, ow, 36, 'Open in Files', 'neutral', 'folder', 13.5, 8))
+    for ic_, _n in reversed(tools):
+        tx_ -= 44
+        parts_.append(R(tx_, 130, 38, 36, 8, fill=C['btn']) + icon(ic_, tx_ + 11, 140, 16, C['fg'], 1.6))
+    sw_ = tx_ - 8 - X0
+    b.append(G('search', R(X0, 130, sw_, 36, 9, fill=C['entry']), icon('search', X0 + 14, 140, 16, C['dim'], 1.7),
+               T(X0 + 42, 153, 'Search in Goa 2019 (words, * and ? work)', 14.5, 400, C['dim'])))
+    b.append(G('tools', *parts_))
     rows = [('folder', 'Day 1 - Beach', '212 files · 1.4 GB'), ('folder', 'Day 2 - Old town', '387 files · 2.6 GB'),
             ('folder', 'Videos', '41 files · 18.2 GB'),
             ('lock', 'Private', 'Couldn’t be read (permission denied)'),
             ('left', '.cache', 'Left out · 2.1 GB'),
             ('file', 'IMG_20191114_181202.jpg', '4.1 MB · 14 Nov 2019'), ('file', 'IMG_20191114_181244.jpg', '3.9 MB · 14 Nov 2019'),
             ('file', 'IMG_20191114_181310.jpg', '4.3 MB · 14 Nov 2019'), ('file', 'trip-notes.txt', '2 KB · 20 Nov 2019')]
-    chips = ['Large Files', 'Large Folders', 'Disk Images', 'Videos', 'Photos', 'Archives', 'Documents', 'Duplicates', 'Encrypted Folders', 'Empty Folders']
-    cx, cy = X0, 178
+    chips = ['Large Files', 'Large Folders', 'Dense Folders', 'Disk Images', 'Videos', 'Photos', 'Archives', 'Documents', 'Duplicates', 'Encrypted Folders', 'Empty Folders', 'Unreadable']
+    cx, cy = X0, 182
     ch = []
     for c_ in chips:
         w_ = tw(c_, 12.5, 600) + 24
@@ -1567,7 +1651,7 @@ def disk_browse():
     b.append(G('listing', *parts))
     b.append(T(X0, y + len(rows) * 60 + 30, 'Showing 4 of 4 files in this folder.', 12.5, 400, C['dim']))
     save('17-disk-browse.svg', 'Winnow — Browse a Disk',
-         'Screen 17: Browse and search a disk from the catalog, with the disk unplugged. Breadcrumbs, folders with totals, files in pages. Search here lists matches; picking one jumps to its folder.',
+         'Screen 17: Browse and search a disk from the catalog, with the disk unplugged. Breadcrumbs, folders with totals, files in pages. Search and the suggested searches work inside the open folder (and below it); the heading names it. Sort (A-Z, Z-A, Last or First Modified, Largest or Smallest First), Rescan this folder and Open in Files sit on the search line. Picking a hit jumps to its folder.',
          '\n'.join(b))
 
 
@@ -1635,6 +1719,6 @@ def disk_detail():
 
 
 if __name__ == '__main__':
-    welcome(); setup(); scanning(); results(); similar(); compare(); confirm(); smart_select_images(); smart_select_files(); background_scan(); preferences(); scan_problems()
+    home(); welcome(); setup(); scanning(); results(); similar(); compare(); confirm(); smart_select_images(); smart_select_files(); background_scan(); preferences(); scan_problems()
     disks(); add_disk(); disk_scanning(); disk_synced(); disk_detail(); disk_browse(); disk_overview()
     print('\n'.join(sorted(os.listdir(OUT))))

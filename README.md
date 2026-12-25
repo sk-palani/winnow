@@ -4,14 +4,16 @@
 
 **Keep the grain, lose the chaff.** Find and clean up duplicate files and similar photos.
 
-Winnow is a GNOME app (GTK 4 + libadwaita, written in Rust) that scans your folders and drives for identical files and look-alike photos, helps you decide which copy to keep, and cleans up safely. Files go to the Trash with Undo, never deleted permanently.
+Winnow is a GNOME app (GTK 4 + libadwaita, written in Rust) that scans your folders and drives for identical files and look-alike photos, helps you decide which copy to keep, and cleans up safely. Files go to the Trash with Undo, never deleted permanently. It also keeps an offline **disk catalog**: what is on each of your drives, how healthy they are, and where copies live, searchable even when a disk is on the shelf.
 
 > **Status:** usable early build. Identical files and similar photos are in the tree (CLI + GTK). Smart Select polish, matching folders, and Flathub packaging are still ahead — see [`docs/SPEC.md`](docs/SPEC.md) §8.
 
-![Results screen](docs/screens/png/4-results.png)
+![Home screen](docs/screens/png/0-home.png)
 
 ## Features
 
+- **Disk catalog** (offline shadows of your drives): add a disk once, then search, browse and compare it with the disk unplugged. Resync reads only new and changed files (or only folders whose date changed), Rescan re-reads one folder, SMART health and Verify check the drive, and fingerprints find copies across disks. A few hundred bytes per file on disk
+- **Browse a disk from the catalog**: sort, search inside a folder, and one-click lists such as Large Files, Dense Folders, Duplicates and Encrypted Folders
 - **Scan several folders and drives at once**, with exclude patterns (`**/node_modules`, `*.tmp`, …) that skip matching folders entirely
 - **Identical files**: a fast funnel (size → first/last 4 KB → full BLAKE3 hash), so most files are never fully read
 - **Similar images** with a live similarity slider ("Identical" → "Loosely similar"), grid review, and wipe compare with zoom and pan
@@ -51,8 +53,9 @@ For **identical files** and **similar images**, Winnow is in the same family as 
 
 | | |
 |---|---|
-| ![Welcome](docs/screens/png/1-welcome.png) | ![Scan setup](docs/screens/png/2-scan-setup.png) |
-| ![Similar images](docs/screens/png/5-similar-images.png) | ![Dark style](docs/screens/png/dark/4-results.png) |
+| ![Home](docs/screens/png/0-home.png) | ![Browse a disk](docs/screens/png/17-disk-browse.png) |
+| ![Results](docs/screens/png/4-results.png) | ![Similar images](docs/screens/png/5-similar-images.png) |
+| ![Scan setup](docs/screens/png/2-scan-setup.png) | ![Dark style](docs/screens/png/dark/0-home.png) |
 
 Editable SVGs (light and dark) live in [`docs/screens/`](docs/screens/). Regenerate with `python3 docs/screens/make_screens.py` and `--dark`.
 

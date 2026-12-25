@@ -150,20 +150,22 @@ SSD/NVMe: 8–16 parallel readers. HDD: one reader per disk, order by inode. `po
 
 ### Catalog (disk shadows)
 
-`catalog` (schema, search, verify, health records), `catalog_scan` (live scanner), `detect` (drives and mounting), `health` (SMART). SQLite, WAL, opened per thread.
+`catalog` (schema, search, verify, health records), `catalog_scan` (live scanner), `keys` (stable row keys), `upgrade` (file-table layout and the one-time rewrite), `detect` (drives and mounting), `health` (SMART). SQLite, WAL, opened per thread.
 
 | Table | Holds |
 |---|---|
-| `disks` | label, filesystem UUID/label/type, drive serial/WWN/model/size |
-| `files` | per disk: path, `dir`, size, mtime, BLAKE3 `hash` (indexed), inode, link count, optional image `phash`, `seen_run` |
+| `disks` | label, filesystem UUID/label/type, drive serial/WWN/model/size, `uid` (the key its rows are made from, set once), `root_rel` (where under its mount the last sync started) |
+| `files` | per disk, keyed `(disk_id, id)`: `id` and `dir_id` are 16-byte UUID v5 keys (below), the whole `path`, size, mtime, BLAKE3 `hash` (indexed), inode, link count, optional image `phash`. Indexes: hash, `(disk_id, dir_id)`, `(disk_id, size DESC)` |
 | `dirs` | every folder incl. empty ones: parent, recursive file count and bytes |
 | `symlinks`, `disk_types`, `disk_layout` | links and targets; contents by type; partition table at last scan |
 | `scan_runs`, `scan_issues` | one row per sync with its JSON report; problems found |
 | `health`, `verifies` | SMART snapshots; content verify results |
 
-`Catalog::start_scan` runs a scan on its own thread and returns a `CatalogScanHandle` (pause, resume, cancel) plus an `async_channel` of `CatalogEvent` (`Stage`, `Walk`, `Plan`, `Progress`, `Issue`, terminal `Finished`/`Cancelled`/`Interrupted`). Phases: walk (stat only) → plan (new / changed / unchanged against the stored rows) → read (two threads hash; results flow to one writer that saves every 200 files or 2 s) → save (drop vanished rows via `seen_run`, rebuild `dirs`, types, layout). Schema upgrades run in `catalog_scan::migrate` keyed on `PRAGMA user_version`.
+`Catalog::start_scan` runs a scan on its own thread and returns a `CatalogScanHandle` (pause, resume, cancel) plus an `async_channel` of `CatalogEvent` (`Stage`, `Walk`, `Plan`, `Progress`, `Issue`, terminal `Finished`/`Cancelled`/`Interrupted`). Phases: walk (stat only) → plan (new / changed / unchanged against the stored rows) → read (two threads hash; results flow to one writer that saves every 200 files or 2 s) → save (drop rows whose path was not walked, rebuild `dirs`, types, layout). Schema upgrades run in `catalog_scan::migrate` keyed on `PRAGMA user_version`.
 
-GTK side: `catalog_ui` (Disks page, detail page), `catalog_ui/picker` (detected drives, hot-plug refresh via `gio::VolumeMonitor`), `catalog_ui/scan_view` (the live page and the result).
+**Row keys (layout v8).** A file's `id` is UUID v5 of `file\0<disk uid>\0<path>` and its `dir_id` is the same for `dir\0<disk uid>\0<folder>`, under the namespace `uuid5(DNS, "io.github.sk_palani.Winnow")`. The same file on the same disk always gets the same key, so a sync writes by key with no lookup. A move is a new key (a new row). The namespace and name formats are frozen (`keys.rs` pins them to values from Python's `uuid5`). Queries that look a folder up by `dir_id` say `INDEXED BY files_dir`: left to itself SQLite scans the disk's whole primary key for each folder. Opening an older catalog copies it to `catalog.db.before-v8` and rewrites `files` in one transaction (`upgrade::rebuild_files`); the GUI shows progress (`upgrade_ui`).
+
+GTK side: `catalog_ui/home` (the start screen), `catalog_ui` (Disks page, detail page), `catalog_ui/picker` (detected drives, hot-plug refresh via `gio::VolumeMonitor`), `catalog_ui/scan_view` (the live page and the result).
 
 ## 5. Testing
 
