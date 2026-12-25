@@ -45,3 +45,16 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+  release-notes:
+    name: release notes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The current version has release notes
+        run: |
+          # Catches a version bump with no entry in the metainfo, or an entry that
+          # does not parse, before a tag is pushed.
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          python3 scripts/release-notes.py "$version" --repo "$GITHUB_REPOSITORY" > /dev/null

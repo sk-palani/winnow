@@ -4,7 +4,9 @@ name: Release
 #   flatpak install Winnow-<version>.flatpak
 #
 # - Push a tag such as v0.2.0: builds the bundle and creates a DRAFT release
-#   with the file attached. Check it, then press Publish on GitHub.
+#   with the file attached. The notes are written from the version's entry in
+#   the metainfo (data/*.metainfo.xml.in), with install steps and the checksum.
+#   Check it, then press Publish on GitHub.
 # - Run it by hand (Actions tab, "Run workflow"): builds the same bundle and
 #   keeps it as a build artifact for 14 days. Nothing is published.
 
@@ -28,6 +30,8 @@ jobs:
       contents: write # to create the draft release
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the tags, for the link to the previous release
 
       - name: Work out the version
         id: version
@@ -83,7 +87,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # The notes come from this version's entry in the metainfo, plus how to
+          # install and the bundle's checksum. The step fails if there is no entry.
+          prev=$(git describe --tags --abbrev=0 --match 'v*' "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+          python3 scripts/release-notes.py "${{ steps.version.outputs.version }}" \
+            --repo "${GITHUB_REPOSITORY}" --prev "$prev" --sha256 SHA256SUMS > notes.md
+          cat notes.md
           gh release create "${GITHUB_REF_NAME}" \
             --draft --title "Winnow ${{ steps.version.outputs.version }}" \
-            --generate-notes \
+            --notes-file notes.md \
             Winnow-*.flatpak SHA256SUMS
