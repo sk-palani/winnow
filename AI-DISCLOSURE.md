@@ -196,6 +196,7 @@ Extent scale: **Generated** = written mostly by AI · **Assisted** = human-writt
 | 2026-12-25 | M9 | `crates/winnow-gtk/src/catalog_ui/browse.rs` | Breadcrumbs keep the open folder while a search or quick-search chip is shown; the empty-result message names the folder | Generated | ☐ |
 | 2026-12-25 | M9 | `crates/winnow-core/src/catalog.rs`, `catalog_scan.rs` (test), `lib.rs`, `crates/winnow-gtk/src/catalog_ui/browse.rs` | Sort menu in the disk browser (Name, Size, Date Modified; ascending or descending): folder listings are ordered in SQL (folders first, stable across pages, `list_dir_sorted`), search and quick-search results are rearranged in place; test | Generated | ☐ |
 | 2026-12-25 | M9 | `crates/winnow-gtk/src/catalog_ui/browse.rs` | Disk browser tools restyled like the file manager: Sort is one icon menu with a single radio list (A–Z, Z–A, Last/First Modified, Largest/Smallest First); Sort, Rescan (icons with tooltips) and Open in Files share the search box's line | Generated | ☐ |
+| 2026-12-25 | M9 | `crates/winnow-gtk/src/catalog_ui.rs` | "Find Duplicates in These Folders…" applies the disk's recorded root offset (`root_rel`) when it turns catalogued paths into folders on the plugged-in disk | Generated | ☐ |
 
 ## Summary for the Flathub PR (fill in before submitting)
 > Approximate share of AI-generated code: __%. Affected areas: __. Everything was reviewed and tested by the maintainer. The manifest and this submission were written by hand.

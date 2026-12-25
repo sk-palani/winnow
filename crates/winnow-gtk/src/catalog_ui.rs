@@ -1636,7 +1636,11 @@ fn find_duplicates_of(ctx: &Rc<Disks>, hash: &str) {
                             .iter()
                             .find(|(l, _)| *l == hit.disk)
                             .and_then(|(_, u)| u.as_deref())
-                            .and_then(find_mount)
+                            .and_then(|u| {
+                                // A folder catalogued below its mount keeps paths relative to it.
+                                let rel = cat.root_rel_for_uuid(u).unwrap_or_default();
+                                find_mount(u).map(|m| m.join(rel))
+                            })
                     })
                     .clone();
                 let Some(mount) = mount else { continue };
