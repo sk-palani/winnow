@@ -587,13 +587,23 @@ impl Catalog {
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CatalogError> {
+        Self::open_with_progress(path, &|_, _| {})
+    }
+
+    /// Like `open`, but reports (rows done, rows total) while an old catalog is
+    /// rewritten into the current layout, which can take minutes on a big one.
+    /// See `upgrade_needed` to find out beforehand.
+    pub fn open_with_progress(
+        path: impl AsRef<Path>,
+        progress: &dyn Fn(u64, u64),
+    ) -> Result<Self, CatalogError> {
         // Opening switches the journal mode and runs migrations. Two syncs
         // starting together can collide there, and SQLite reports that at once
         // instead of waiting, so try again a few times.
         let path = path.as_ref();
         let mut tries = 0;
         loop {
-            match Self::open_once(path) {
+            match Self::open_once(path, progress) {
                 Err(CatalogError::Sqlite(rusqlite::Error::SqliteFailure(e, _)))
                     if tries < 20
                         && matches!(
@@ -609,7 +619,7 @@ impl Catalog {
         }
     }
 
-    fn open_once(path: &Path) -> Result<Self, CatalogError> {
+    fn open_once(path: &Path, progress: &dyn Fn(u64, u64)) -> Result<Self, CatalogError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -632,15 +642,6 @@ impl Catalog {
                last_scanned INTEGER,
                excludes TEXT
              );
-             CREATE TABLE IF NOT EXISTS files (
-               disk_id INTEGER NOT NULL REFERENCES disks(id) ON DELETE CASCADE,
-               path TEXT NOT NULL,
-               size INTEGER NOT NULL,
-               mtime_ns INTEGER NOT NULL,
-               hash BLOB NOT NULL,
-               PRIMARY KEY (disk_id, path)
-             ) WITHOUT ROWID;
-             CREATE INDEX IF NOT EXISTS files_hash ON files(hash);
              CREATE TABLE IF NOT EXISTS health (
                id INTEGER PRIMARY KEY,
                disk_id INTEGER NOT NULL REFERENCES disks(id) ON DELETE CASCADE,
@@ -656,7 +657,7 @@ impl Catalog {
                report TEXT NOT NULL
              );",
         )?;
-        crate::catalog_scan::migrate(&conn)?;
+        crate::catalog_scan::migrate(&conn, progress)?;
         Ok(Self {
             conn,
             path: path.to_path_buf(),
@@ -739,8 +740,8 @@ impl Catalog {
         self.conn.execute(
             "INSERT INTO disks
                (label, fs_uuid, fs_label, fs_type, drive_serial, wwn, model, size_bytes, added,
-                external, media, tech)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                external, media, tech, uid)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 label,
                 identity.fs_uuid,
@@ -754,6 +755,7 @@ impl Catalog {
                 identity.external,
                 identity.media.map(MediaKind::as_str),
                 identity.tech.map(DriveTech::as_str),
+                crate::keys::disk_key(identity.fs_uuid.as_deref().unwrap_or(label)),
             ],
         )?;
         Ok(DiskId(self.conn.last_insert_rowid()))
@@ -986,6 +988,19 @@ impl Catalog {
         disk_scan_mode(&self.conn, disk)
     }
 
+    /// Where under its mount point the disk with this filesystem UUID was last
+    /// synced from ("" for the top; `None` if not recorded yet, so resync once).
+    pub fn root_rel_for_uuid(&self, fs_uuid: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT root_rel FROM disks WHERE fs_uuid = ?1",
+                [fs_uuid],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten()
+    }
+
     /// The patterns this disk is scanned with: the saved list, or the defaults
     /// if none was ever saved.
     pub fn disk_excludes(&self, disk: DiskId) -> Result<Vec<String>, CatalogError> {
@@ -1153,11 +1168,27 @@ impl Catalog {
         offset: usize,
         limit: usize,
     ) -> Result<DirPage, CatalogError> {
+        self.list_dir_sorted(disk, dir, offset, limit, Sort::default())
+    }
+
+    /// As `list_dir`, in the order asked for (folders first, then files).
+    pub fn list_dir_sorted(
+        &self,
+        disk: DiskId,
+        dir: &str,
+        offset: usize,
+        limit: usize,
+        sort: Sort,
+    ) -> Result<DirPage, CatalogError> {
         let mut page = DirPage::default();
-        let mut st = self.conn.prepare(
+        // Folder lookups name the folder index (INDEXED BY): left to itself SQLite reads
+        // the disk's whole primary key for each folder, which is 200 ms a folder at 1.3M files.
+        let dir_id = crate::keys::dir_key(&crate::catalog_scan::disk_uid(&self.conn, disk)?, dir);
+        let mut st = self.conn.prepare(&format!(
             "SELECT path, file_count, total_bytes, mtime_ns, encrypted, left_out FROM dirs
-             WHERE disk_id = ?1 AND parent = ?2 ORDER BY path COLLATE NOCASE",
-        )?;
+             WHERE disk_id = ?1 AND parent = ?2 ORDER BY {}",
+            sort.order("path", "total_bytes", "mtime_ns")
+        ))?;
         let rows = st.query_map(params![disk.0, dir], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -1186,18 +1217,20 @@ impl Catalog {
         }
         page.total_dirs = page.entries.len() as u64;
         page.total_files = self.conn.query_row(
-            "SELECT COUNT(*) FROM files WHERE disk_id = ?1 AND dir = ?2",
-            params![disk.0, dir],
+            "SELECT COUNT(*) FROM files INDEXED BY files_dir WHERE disk_id = ?1 AND dir_id = ?2",
+            params![disk.0, dir_id.as_slice()],
             |r| r.get::<_, i64>(0),
         )? as u64;
-        let mut st = self.conn.prepare(
-            "SELECT path, size, mtime_ns FROM files WHERE disk_id = ?1 AND dir = ?2
-             ORDER BY path COLLATE NOCASE LIMIT ?3 OFFSET ?4",
-        )?;
+        let mut st = self.conn.prepare(&format!(
+            "SELECT path, size, mtime_ns FROM files INDEXED BY files_dir
+             WHERE disk_id = ?1 AND dir_id = ?2
+             ORDER BY {} LIMIT ?3 OFFSET ?4",
+            sort.order("path", "size", "mtime_ns")
+        ))?;
         let rows = st.query_map(
             params![
                 disk.0,
-                dir,
+                dir_id.as_slice(),
                 limit.min(i64::MAX as usize) as i64,
                 offset.min(i64::MAX as usize) as i64
             ],
@@ -1248,28 +1281,46 @@ impl Catalog {
         disk: DiskId,
         limit: usize,
     ) -> Result<DuplicateReport, CatalogError> {
+        self.duplicate_groups_in(disk, "", limit)
+    }
+
+    /// As `duplicate_groups`, for copies that are both inside `folder` ("" is the disk).
+    pub fn duplicate_groups_in(
+        &self,
+        disk: DiskId,
+        folder: &str,
+        limit: usize,
+    ) -> Result<DuplicateReport, CatalogError> {
+        let (sc2, extra2) = folder_scope(folder, "path", Some(2));
+        let (sc3, extra3) = folder_scope(folder, "path", Some(3));
         // A copy is a distinct file: hard links share an inode and count once.
         const COPY: &str = "CASE WHEN nlink > 1 AND ino IS NOT NULL THEN 'i' || ino ELSE path END";
         let (total_groups, total_wasted): (i64, i64) = self.conn.query_row(
             &format!(
                 "SELECT COUNT(*), COALESCE(SUM(w), 0) FROM (
                    SELECT MAX(size) * (COUNT(DISTINCT {COPY}) - 1) AS w FROM files
-                   WHERE disk_id = ?1 AND partial >= 0 AND size > 0
+                   WHERE disk_id = ?1 AND partial >= 0 AND size > 0{sc2}
                    GROUP BY hash HAVING COUNT(DISTINCT {COPY}) > 1)"
             ),
-            [disk.0],
+            rusqlite::params_from_iter(
+                std::iter::once(rusqlite::types::Value::from(disk.0)).chain(extra2),
+            ),
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let mut st = self.conn.prepare(&format!(
             "SELECT hash, size, path, partial, nlink, ino FROM files
-             WHERE disk_id = ?1 AND partial >= 0 AND size > 0 AND hash IN (
-               SELECT hash FROM files WHERE disk_id = ?1 AND partial >= 0 AND size > 0
+             WHERE disk_id = ?1 AND partial >= 0 AND size > 0{sc3} AND hash IN (
+               SELECT hash FROM files WHERE disk_id = ?1 AND partial >= 0 AND size > 0{sc3}
                GROUP BY hash HAVING COUNT(DISTINCT {COPY}) > 1
                ORDER BY MAX(size) * (COUNT(DISTINCT {COPY}) - 1) DESC LIMIT ?2)
              ORDER BY hash, path"
         ))?;
         let limit = limit.min(i64::MAX as usize) as i64;
-        let rows = st.query_map(params![disk.0, limit], |r| {
+        let values: Vec<rusqlite::types::Value> = [disk.0.into(), limit.into()]
+            .into_iter()
+            .chain(extra3)
+            .collect();
+        let rows = st.query_map(rusqlite::params_from_iter(values), |r| {
             Ok((
                 r.get::<_, Vec<u8>>(0)?,
                 r.get::<_, i64>(1)? as u64,
@@ -1325,31 +1376,59 @@ impl Catalog {
         min_files: u64,
         limit: usize,
     ) -> Result<Vec<DirEntry>, CatalogError> {
+        self.dense_folders_in(disk, "", min_files, limit)
+    }
+
+    /// As `dense_folders`, only for folders below `folder` ("" is the whole disk).
+    pub fn dense_folders_in(
+        &self,
+        disk: DiskId,
+        folder: &str,
+        min_files: u64,
+        limit: usize,
+    ) -> Result<Vec<DirEntry>, CatalogError> {
+        let below = match folder.trim_matches('/') {
+            "" => String::new(),
+            f => format!("{f}/"),
+        };
         let limit = limit.min(i64::MAX as usize) as i64;
         let min_files = min_files.min(i64::MAX as u64) as i64;
         // Counting needs only the (disk, folder) index; sizes are fetched for the few
         // folders that qualify, not for every file on the disk.
-        let found: Vec<(String, i64)> = {
+        let found: Vec<(Vec<u8>, i64)> = {
             let mut st = self.conn.prepare(
-                "SELECT dir, COUNT(*) AS n FROM files
-                 WHERE disk_id = ?1 AND dir IS NOT NULL
-                 GROUP BY dir HAVING n >= ?2
-                 ORDER BY n DESC, dir LIMIT ?3",
+                "SELECT dir_id, COUNT(*) AS n FROM files INDEXED BY files_dir
+                 WHERE disk_id = ?1
+                 GROUP BY dir_id HAVING n >= ?2",
             )?;
-            let rows = st.query_map(params![disk.0, min_files, limit], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
+            let rows = st.query_map(params![disk.0, min_files], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<Result<_, _>>()?
         };
-        let mut sizes = self
-            .conn
-            .prepare("SELECT COALESCE(SUM(size), 0) FROM files WHERE disk_id = ?1 AND dir = ?2")?;
+        let mut sizes = self.conn.prepare(
+            "SELECT COALESCE(SUM(size), 0) FROM files INDEXED BY files_dir
+                 WHERE disk_id = ?1 AND dir_id = ?2",
+        )?;
+        // A folder's path is not stored beside its key: take it from one of its files.
+        let mut anyone = self.conn.prepare(
+            "SELECT path FROM files INDEXED BY files_dir
+                 WHERE disk_id = ?1 AND dir_id = ?2 LIMIT 1",
+        )?;
+        let mut named: Vec<(String, i64, i64)> = Vec::with_capacity(found.len());
+        for (key, n) in found {
+            let file: String = anyone.query_row(params![disk.0, key], |r| r.get(0))?;
+            if !crate::keys::parent_of(&file).starts_with(&below) {
+                continue;
+            }
+            let size: i64 = sizes.query_row(params![disk.0, key], |r| r.get(0))?;
+            named.push((crate::keys::parent_of(&file).to_string(), n, size));
+        }
+        named.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        named.truncate(limit.max(0) as usize);
         let mut dates = self
             .conn
             .prepare("SELECT mtime_ns FROM dirs WHERE disk_id = ?1 AND path = ?2")?;
-        let mut out = Vec::with_capacity(found.len());
-        for (path, n) in found {
-            let size: i64 = sizes.query_row(params![disk.0, path], |r| r.get(0))?;
+        let mut out = Vec::with_capacity(named.len());
+        for (path, n, size) in named {
             let mtime_ns: i64 = dates
                 .query_row(params![disk.0, path], |r| r.get(0))
                 .unwrap_or(0);
@@ -1379,6 +1458,18 @@ impl Catalog {
         what: Suggestion,
         limit: usize,
     ) -> Result<Vec<DirEntry>, CatalogError> {
+        self.suggested_in(disk, "", what, limit)
+    }
+
+    /// As `suggested`, but only what lies inside `folder` ("" is the whole disk).
+    pub fn suggested_in(
+        &self,
+        disk: DiskId,
+        folder: &str,
+        what: Suggestion,
+        limit: usize,
+    ) -> Result<Vec<DirEntry>, CatalogError> {
+        let folder = folder.trim_matches('/');
         let limit = limit.min(i64::MAX as usize) as i64;
         let file = |r: &rusqlite::Row<'_>| -> rusqlite::Result<DirEntry> {
             let path: String = r.get(0)?;
@@ -1412,29 +1503,44 @@ impl Catalog {
         };
         match what {
             Suggestion::LargeFiles => {
-                let mut st = self.conn.prepare(
-                    "SELECT path, size, mtime_ns FROM files WHERE disk_id = ?1
-                     ORDER BY size DESC LIMIT ?2",
-                )?;
-                let rows = st.query_map(params![disk.0, limit], file)?;
+                let (sc, extra) = folder_scope(folder, "path", Some(3));
+                let mut st = self.conn.prepare(&format!(
+                    "SELECT path, size, mtime_ns FROM files WHERE disk_id = ?1{sc}
+                     ORDER BY size DESC LIMIT ?2"
+                ))?;
+                let values: Vec<rusqlite::types::Value> = [disk.0.into(), limit.into()]
+                    .into_iter()
+                    .chain(extra)
+                    .collect();
+                let rows = st.query_map(rusqlite::params_from_iter(values), file)?;
                 Ok(rows.collect::<Result<_, _>>()?)
             }
             Suggestion::LargeFolders => {
-                let mut st = self.conn.prepare(
+                let (sc, extra) = folder_scope(folder, "path", Some(3));
+                let mut st = self.conn.prepare(&format!(
                     "SELECT path, total_bytes, file_count, mtime_ns, encrypted FROM dirs
-                     WHERE disk_id = ?1 AND path != '' AND left_out IS NULL
-                     ORDER BY total_bytes DESC LIMIT ?2",
-                )?;
-                let rows = st.query_map(params![disk.0, limit], dir)?;
+                     WHERE disk_id = ?1 AND path != '' AND left_out IS NULL{sc}
+                     ORDER BY total_bytes DESC LIMIT ?2"
+                ))?;
+                let values: Vec<rusqlite::types::Value> = [disk.0.into(), limit.into()]
+                    .into_iter()
+                    .chain(extra)
+                    .collect();
+                let rows = st.query_map(rusqlite::params_from_iter(values), dir)?;
                 Ok(rows.collect::<Result<_, _>>()?)
             }
             Suggestion::DenseFolders => {
-                self.dense_folders(disk, DEFAULT_DENSE_FOLDER_FILES, limit as usize)
+                self.dense_folders_in(disk, folder, DEFAULT_DENSE_FOLDER_FILES, limit as usize)
             }
             Suggestion::Unreadable => {
+                let below = format!("{folder}/");
                 let paths = self.unreadable_paths(disk)?;
                 let mut out = Vec::new();
-                for path in paths.into_iter().take(limit as usize) {
+                for path in paths
+                    .into_iter()
+                    .filter(|p| folder.is_empty() || p.starts_with(&below))
+                    .take(limit as usize)
+                {
                     let is_dir: bool = self.conn.query_row(
                         "SELECT EXISTS(SELECT 1 FROM dirs WHERE disk_id = ?1 AND path = ?2)",
                         params![disk.0, path],
@@ -1456,33 +1562,48 @@ impl Catalog {
                 Ok(out)
             }
             Suggestion::EncryptedFolders => {
-                let mut st = self.conn.prepare(
+                let (sc, extra) = folder_scope(folder, "path", Some(3));
+                let mut st = self.conn.prepare(&format!(
                     "SELECT path, total_bytes, file_count, mtime_ns, encrypted FROM dirs
-                     WHERE disk_id = ?1 AND encrypted IS NOT NULL
-                     ORDER BY total_bytes DESC LIMIT ?2",
-                )?;
-                let rows = st.query_map(params![disk.0, limit], dir)?;
+                     WHERE disk_id = ?1 AND encrypted IS NOT NULL{sc}
+                     ORDER BY total_bytes DESC LIMIT ?2"
+                ))?;
+                let values: Vec<rusqlite::types::Value> = [disk.0.into(), limit.into()]
+                    .into_iter()
+                    .chain(extra)
+                    .collect();
+                let rows = st.query_map(rusqlite::params_from_iter(values), dir)?;
                 Ok(rows.collect::<Result<_, _>>()?)
             }
             Suggestion::EmptyFolders => {
-                let mut st = self.conn.prepare(
+                let (sc, extra) = folder_scope(folder, "path", Some(3));
+                let mut st = self.conn.prepare(&format!(
                     "SELECT path, total_bytes, file_count, mtime_ns, encrypted FROM dirs
-                     WHERE disk_id = ?1 AND path != '' AND file_count = 0 AND encrypted IS NULL AND left_out IS NULL
-                     ORDER BY path COLLATE NOCASE LIMIT ?2",
-                )?;
-                let rows = st.query_map(params![disk.0, limit], dir)?;
+                     WHERE disk_id = ?1 AND path != '' AND file_count = 0 AND encrypted IS NULL AND left_out IS NULL{sc}
+                     ORDER BY path COLLATE NOCASE LIMIT ?2"
+                ))?;
+                let values: Vec<rusqlite::types::Value> = [disk.0.into(), limit.into()]
+                    .into_iter()
+                    .chain(extra)
+                    .collect();
+                let rows = st.query_map(rusqlite::params_from_iter(values), dir)?;
                 Ok(rows.collect::<Result<_, _>>()?)
             }
             Suggestion::Duplicates => {
                 // Zero-byte files all share one hash and are not worth listing.
-                let mut st = self.conn.prepare(
+                let (sc, extra) = folder_scope(folder, "path", Some(3));
+                let mut st = self.conn.prepare(&format!(
                     "SELECT path, size, mtime_ns FROM files
-                     WHERE disk_id = ?1 AND partial >= 0 AND size > 0 AND hash IN (
-                       SELECT hash FROM files WHERE disk_id = ?1 AND partial >= 0 AND size > 0
+                     WHERE disk_id = ?1 AND partial >= 0 AND size > 0{sc} AND hash IN (
+                       SELECT hash FROM files WHERE disk_id = ?1 AND partial >= 0 AND size > 0{sc}
                        GROUP BY hash HAVING COUNT(*) > 1)
-                     ORDER BY size DESC, hash, path LIMIT ?2",
-                )?;
-                let rows = st.query_map(params![disk.0, limit], file)?;
+                     ORDER BY size DESC, hash, path LIMIT ?2"
+                ))?;
+                let values: Vec<rusqlite::types::Value> = [disk.0.into(), limit.into()]
+                    .into_iter()
+                    .chain(extra)
+                    .collect();
+                let rows = st.query_map(rusqlite::params_from_iter(values), file)?;
                 Ok(rows.collect::<Result<_, _>>()?)
             }
             Suggestion::Category(category) => {
@@ -1491,11 +1612,13 @@ impl Catalog {
                     return Ok(Vec::new());
                 }
                 let clause = vec!["lower(path) LIKE ? ESCAPE '\\'"; exts.len()].join(" OR ");
+                let (sc, extra) = folder_scope(folder, "path", None);
                 let sql = format!(
-                    "SELECT path, size, mtime_ns FROM files WHERE disk_id = ? AND ({clause})
+                    "SELECT path, size, mtime_ns FROM files WHERE disk_id = ?{sc} AND ({clause})
                      ORDER BY size DESC LIMIT ?"
                 );
                 let mut values: Vec<rusqlite::types::Value> = vec![disk.0.into()];
+                values.extend(extra);
                 values.extend(exts.iter().map(|e| format!("%.{e}").into()));
                 values.push(limit.into());
                 let mut st = self.conn.prepare(&sql)?;
@@ -1536,6 +1659,25 @@ impl Catalog {
             &SearchFilter {
                 query: query.to_string(),
                 disks: disk.map(|d| vec![d]),
+                ..SearchFilter::default()
+            },
+            limit,
+        )
+    }
+
+    /// Like `search_in`, but only inside `folder` (and below) of that disk.
+    pub fn search_under(
+        &self,
+        disk: DiskId,
+        folder: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, CatalogError> {
+        self.search_filtered(
+            &SearchFilter {
+                query: query.to_string(),
+                disks: Some(vec![disk]),
+                folder: Some(folder.to_string()),
                 ..SearchFilter::default()
             },
             limit,
@@ -1643,6 +1785,16 @@ impl Catalog {
                 parts.join(if negate { " AND " } else { " OR " })
             ));
         }
+        if let Some(folder) = filter.folder.as_deref().map(|f| f.trim_matches('/')) {
+            if !folder.is_empty() {
+                // Everything from "folder/" up to (not including) "folder0": '0' is the
+                // character after '/', so this is exactly the folder's subtree.
+                args.push(format!("{folder}/").into());
+                clauses.push(format!("f.path >= ?{}", args.len()));
+                args.push(format!("{folder}0").into());
+                clauses.push(format!("f.path < ?{}", args.len()));
+            }
+        }
         // Words are all required (in any order); `*` stands for any text and `?`
         // for one character. Matching is case-insensitive for ASCII.
         let (wanted, unwanted) = search_patterns(&filter.query);
@@ -1727,6 +1879,59 @@ impl Catalog {
     }
 }
 
+/// SQL that keeps `col` inside `folder` (below it, not the folder itself), and the
+/// values for it. `first` numbers the parameters (`None` for plain `?`). Empty for the
+/// top of the disk, so an unscoped query is exactly what it was.
+fn folder_scope(
+    folder: &str,
+    col: &str,
+    first: Option<usize>,
+) -> (String, Vec<rusqlite::types::Value>) {
+    let folder = folder.trim_matches('/');
+    if folder.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let (a, b) = match first {
+        Some(n) => (format!("?{n}"), format!("?{}", n + 1)),
+        None => ("?".into(), "?".into()),
+    };
+    // From "folder/" up to "folder0": '0' is the character after '/'.
+    (
+        format!(" AND {col} >= {a} AND {col} < {b}"),
+        vec![format!("{folder}/").into(), format!("{folder}0").into()],
+    )
+}
+
+/// What a folder listing is sorted by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortBy {
+    #[default]
+    Name,
+    Size,
+    Modified,
+}
+
+/// How a listing is ordered. Folders always come before files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Sort {
+    pub by: SortBy,
+    pub descending: bool,
+}
+
+impl Sort {
+    /// `ORDER BY` text for a listing: `size`/`mtime` are the column names to use,
+    /// and the name always breaks ties so the order is stable between pages.
+    fn order(&self, name: &str, size: &str, mtime: &str) -> String {
+        let key = match self.by {
+            SortBy::Name => format!("{name} COLLATE NOCASE"),
+            SortBy::Size => size.to_string(),
+            SortBy::Modified => mtime.to_string(),
+        };
+        let dir = if self.descending { "DESC" } else { "ASC" };
+        format!("{key} {dir}, {name} COLLATE NOCASE ASC")
+    }
+}
+
 /// What to look for in the catalog. Empty fields do not restrict anything.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SearchFilter {
@@ -1740,6 +1945,9 @@ pub struct SearchFilter {
     pub exclude_extensions: Vec<String>,
     /// Only these disks; `None` is every disk.
     pub disks: Option<Vec<DiskId>>,
+    /// Only files inside this folder and below it (a path relative to the disk
+    /// root); `None` or "" is the whole disk. Meant for a single disk.
+    pub folder: Option<String>,
 }
 
 impl SearchFilter {
@@ -2071,7 +2279,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn default_db_path() -> Result<PathBuf, CatalogError> {
+pub fn default_db_path() -> Result<PathBuf, CatalogError> {
     let base = dirs::data_dir().ok_or(CatalogError::BadDir)?;
     Ok(base.join("winnow").join("catalog.db"))
 }
@@ -2194,6 +2402,42 @@ mod tests {
         assert_eq!(n("fedora notes"), 0, "every word must match");
         assert_eq!(n("50%_"), 1, "percent and underscore stay literal");
         assert_eq!(n("   "), 0);
+    }
+
+    #[test]
+    fn a_search_can_stay_inside_one_folder() {
+        let data = tempdir().unwrap();
+        let mut cat = Catalog::open(data.path().join("c.db")).unwrap();
+        let id = cat.upsert_disk("d", &DiskIdentity::default()).unwrap();
+        for (n, p) in [
+            "work/a.txt",
+            "work/sub/a.txt",
+            "work2/a.txt",
+            "other/a.txt",
+            "a.txt",
+        ]
+        .iter()
+        .enumerate()
+        {
+            cat.conn
+                .execute(
+                    "INSERT INTO files (disk_id, id, dir_id, path, size, mtime_ns, hash)
+                     VALUES (?1, ?2, x'00', ?3, 1, 1, zeroblob(32))",
+                    params![id.0, vec![n as u8; 16], p],
+                )
+                .unwrap();
+        }
+        let found = |folder: &str| -> Vec<String> {
+            cat.search_under(id, folder, "a.txt", 50)
+                .unwrap()
+                .into_iter()
+                .map(|h| h.path)
+                .collect()
+        };
+        assert_eq!(found("work"), ["work/a.txt", "work/sub/a.txt"]);
+        assert_eq!(found("work/"), ["work/a.txt", "work/sub/a.txt"]);
+        assert_eq!(found("work/sub"), ["work/sub/a.txt"]);
+        assert_eq!(found("").len(), 5, "the top of the disk is everything");
     }
 
     #[test]
@@ -2455,7 +2699,8 @@ mod tests {
         let id = cat.upsert_disk("blue", &ident).unwrap();
         cat.conn
             .execute(
-                "INSERT INTO files (disk_id, path, size, mtime_ns, hash, dir) VALUES (?1, 'a.txt', 1, 1, zeroblob(32), '')",
+                "INSERT INTO files (disk_id, id, dir_id, path, size, mtime_ns, hash)
+                 VALUES (?1, x'01', x'02', 'a.txt', 1, 1, zeroblob(32))",
                 [id.0],
             )
             .unwrap();

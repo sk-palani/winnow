@@ -17,6 +17,7 @@ pub mod exact;
 pub mod health;
 pub mod image_hash;
 pub mod journal;
+pub mod keys;
 pub mod model;
 pub mod preferences;
 pub mod scan;
@@ -25,6 +26,7 @@ pub mod sessions;
 pub mod similar;
 pub mod tools;
 pub mod transfer;
+pub mod upgrade;
 pub mod vault;
 pub mod verify;
 pub mod walk;
@@ -38,8 +40,8 @@ pub use cache::{CacheError, HashCache};
 pub use catalog::{
     detect_identity, find_mount, suggest_label, Catalog, CatalogError, CatalogScanOptions,
     CatalogScanStats, DirEntry, DirPage, DiskDuplicates, DiskId, DiskIdentity, DiskSummary,
-    DriveTech, DuplicateReport, MediaKind, ScanScope, SearchFilter, SearchHit, Suggestion,
-    VerifyReport, DEFAULT_CATALOG_EXCLUDES, DEFAULT_DENSE_FOLDER_FILES,
+    DriveTech, DuplicateReport, MediaKind, ScanScope, SearchFilter, SearchHit, Sort, SortBy,
+    Suggestion, VerifyReport, DEFAULT_CATALOG_EXCLUDES, DEFAULT_DENSE_FOLDER_FILES,
 };
 pub use catalog_scan::{
     CatalogEvent, CatalogScanHandle, CatalogStage, Change, ChangeKind, FileCategory, IssueKind,

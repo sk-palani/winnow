@@ -339,10 +339,26 @@ fn print_json<T: Serialize>(value: &T, pretty: bool) -> Result<()> {
 }
 
 fn run_catalog(db: Option<PathBuf>, action: CatalogCommand) -> Result<()> {
-    let mut catalog = match db {
-        Some(path) => Catalog::open(path),
-        None => Catalog::open_default(),
+    let path = match db {
+        Some(path) => path,
+        None => {
+            winnow_core::catalog::default_db_path().context("could not find the data folder")?
+        }
+    };
+    if winnow_core::upgrade::upgrade_needed(&path) {
+        eprintln!(
+            "Upgrading the catalog to the smaller layout. A copy of the old one is kept as {}.",
+            winnow_core::upgrade::backup_path(&path).display()
+        );
     }
+    let last = std::cell::Cell::new(u64::MAX);
+    let mut catalog = Catalog::open_with_progress(&path, &|done, total| {
+        let pct = (done * 100).checked_div(total).unwrap_or(100);
+        if pct != last.get() && pct % 5 == 0 {
+            last.set(pct);
+            eprintln!("  {pct}% ({done} of {total} files)");
+        }
+    })
     .context("could not open the catalog")?;
     match action {
         CatalogCommand::Add {

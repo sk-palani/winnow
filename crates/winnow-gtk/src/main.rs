@@ -15,6 +15,7 @@ mod similar_scan;
 mod thumbnails;
 mod transfer_ui;
 mod trash;
+mod upgrade_ui;
 mod util;
 mod volumes;
 mod window;

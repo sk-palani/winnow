@@ -485,9 +485,15 @@ pub(crate) fn empty_report(state: RunState) -> ScanReport {
 // ── schema ──────────────────────────────────────────────────────────────────
 
 /// Create the tables added after the first release and upgrade older files.
-pub(crate) fn migrate(conn: &Connection) -> Result<(), CatalogError> {
+pub(crate) fn migrate(conn: &Connection, progress: &dyn Fn(u64, u64)) -> Result<(), CatalogError> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version < 2 {
+    // A catalog from before version 8 keys its file rows by path text. Its steps
+    // below run first, then `crate::upgrade` rewrites the table (last in this function).
+    let old_layout = crate::upgrade::has_old_files_table(conn)?;
+    if !old_layout {
+        conn.execute_batch(crate::upgrade::FILES_V8)?;
+    }
+    if old_layout && version < 2 {
         conn.execute_batch(
             "ALTER TABLE files ADD COLUMN dir TEXT;
              ALTER TABLE files ADD COLUMN ino INTEGER;
@@ -511,10 +517,13 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), CatalogError> {
         }
         tx.commit()?;
     }
-    conn.execute_batch("CREATE INDEX IF NOT EXISTS files_size ON files(disk_id, size DESC);")?;
-    let has_partial = conn
-        .prepare("SELECT 1 FROM pragma_table_info('files') WHERE name = 'partial'")?
-        .exists([])?;
+    if old_layout {
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS files_size ON files(disk_id, size DESC);")?;
+    }
+    let has_partial = !old_layout
+        || conn
+            .prepare("SELECT 1 FROM pragma_table_info('files') WHERE name = 'partial'")?
+            .exists([])?;
     if !has_partial {
         // 0 = whole file read, N > 0 = first and last N MiB only, -1 = not read.
         conn.execute_batch("ALTER TABLE files ADD COLUMN partial INTEGER NOT NULL DEFAULT 0;")?;
@@ -525,9 +534,11 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), CatalogError> {
     if !has_excludes {
         conn.execute_batch("ALTER TABLE disks ADD COLUMN excludes TEXT;")?;
     }
+    if old_layout {
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS files_dir ON files(disk_id, dir);")?;
+    }
     conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS files_dir ON files(disk_id, dir);
-         CREATE TABLE IF NOT EXISTS dirs (
+        "CREATE TABLE IF NOT EXISTS dirs (
            disk_id INTEGER NOT NULL REFERENCES disks(id) ON DELETE CASCADE,
            path TEXT NOT NULL,
            parent TEXT,
@@ -570,6 +581,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), CatalogError> {
          );
          PRAGMA user_version = 7;",
     )?;
+    crate::upgrade::add_disk_uid(conn)?;
     for (column, ddl) in [
         (
             "sample_pct",
@@ -583,6 +595,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), CatalogError> {
         ("removed", "ALTER TABLE disks ADD COLUMN removed INTEGER;"),
         ("media", "ALTER TABLE disks ADD COLUMN media TEXT;"),
         ("tech", "ALTER TABLE disks ADD COLUMN tech TEXT;"),
+        ("root_rel", "ALTER TABLE disks ADD COLUMN root_rel TEXT;"),
     ] {
         let present = conn
             .prepare("SELECT 1 FROM pragma_table_info('disks') WHERE name = ?1")?
@@ -591,7 +604,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), CatalogError> {
             conn.execute_batch(ddl)?;
         }
     }
-    if version < 7 {
+    if old_layout && version < 7 {
         // Sampled fingerprints made before the percentage scheme are not comparable
         // with new ones: mark them unfingerprinted so the next sync redoes them.
         conn.execute_batch(
@@ -618,7 +631,43 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), CatalogError> {
         // recorded by stat only; nothing inside is listed or fingerprinted.
         conn.execute_batch("ALTER TABLE dirs ADD COLUMN left_out TEXT;")?;
     }
+    if old_layout {
+        crate::upgrade::rebuild_files(conn, progress)?;
+    }
     Ok(())
+}
+
+/// Remember where under the disk's mount point this sync started, so a folder
+/// catalogued from `/home/me` can be opened again as `<mount>/me/…`. Best effort:
+/// the offset only matters for opening files, never for the scan itself.
+fn record_root(conn: &Connection, disk: DiskId, root: &Path) {
+    let uuid: Option<String> = conn
+        .query_row("SELECT fs_uuid FROM disks WHERE id = ?1", [disk.0], |r| {
+            r.get(0)
+        })
+        .ok()
+        .flatten();
+    let Some(mount) = uuid.and_then(|u| crate::catalog::find_mount(&u)) else {
+        return;
+    };
+    let rel = root_offset(&mount, root);
+    let _ = conn.execute(
+        "UPDATE disks SET root_rel = ?2 WHERE id = ?1",
+        params![disk.0, rel],
+    );
+}
+
+/// `root` as a path below `mount` ("" when it is the mount itself or lies elsewhere).
+fn root_offset(mount: &Path, root: &Path) -> String {
+    root.strip_prefix(mount)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The key that stands for this disk inside every file and folder key.
+/// A disk row without one (it can only be one that was just added by hand) gets it now.
+pub(crate) fn disk_uid(conn: &Connection, disk: DiskId) -> Result<String, CatalogError> {
+    crate::upgrade::disk_uid(conn, disk.0)
 }
 
 fn parent_of(rel: &str) -> &str {
@@ -744,12 +793,12 @@ fn mtime_of(meta: &fs::Metadata) -> i64 {
 }
 
 const UPSERT: &str = "INSERT INTO files
-       (disk_id, path, dir, size, mtime_ns, hash, ino, nlink, seen_run, phash, partial)
+       (disk_id, id, dir_id, path, size, mtime_ns, hash, ino, nlink, phash, partial)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-     ON CONFLICT(disk_id, path) DO UPDATE SET
-       dir = excluded.dir, size = excluded.size, mtime_ns = excluded.mtime_ns,
+     ON CONFLICT(disk_id, id) DO UPDATE SET
+       size = excluded.size, mtime_ns = excluded.mtime_ns,
        hash = excluded.hash, ino = excluded.ino, nlink = excluded.nlink,
-       seen_run = excluded.seen_run, phash = COALESCE(excluded.phash, files.phash),
+       phash = COALESCE(excluded.phash, files.phash),
        partial = excluded.partial";
 
 pub(crate) fn run_scan(
@@ -835,6 +884,10 @@ pub(crate) fn run_scan(
 
     // 2. Plan.
     emit(CatalogEvent::Stage(CatalogStage::Planning));
+    let uid = disk_uid(conn, disk)?;
+    if scope.is_none() {
+        record_root(conn, disk, root);
+    }
     let known = load_known(conn, disk)?;
     let want_phash = options.similar_hash;
     // How files are fingerprinted this time (the `partial` column's values).
@@ -923,16 +976,17 @@ pub(crate) fn run_scan(
             for &i in chunk {
                 let f = &walked.files[i];
                 let k = &known[&f.rel];
+                let (id, dir_id) = crate::keys::file_and_dir(&uid, &f.rel);
                 st.execute(params![
                     disk.0,
+                    id.as_slice(),
+                    dir_id.as_slice(),
                     f.rel,
-                    parent_of(&f.rel),
                     f.size as i64,
                     f.mtime_ns,
                     k.hash.as_slice(),
                     f.ino as i64,
                     f.nlink as i64,
-                    run_id,
                     Option::<&[u8]>::None,
                     k.partial,
                 ])?;
@@ -1057,7 +1111,7 @@ pub(crate) fn run_scan(
                     || (!pending.is_empty() && last_flush.elapsed().as_secs() >= BATCH_SECS)
                     || (finished && !pending.is_empty())
                 {
-                    if let Err(e) = flush(conn, disk, run_id, files, &mut pending) {
+                    if let Err(e) = flush(conn, disk, &uid, files, &mut pending) {
                         write_error = Some(e);
                         ctl.cancel.store(true, Ordering::Relaxed);
                     }
@@ -1183,9 +1237,9 @@ pub(crate) fn run_scan(
         })
         .collect();
     {
-        let mut del = tx.prepare("DELETE FROM files WHERE disk_id = ?1 AND path = ?2")?;
+        let mut del = tx.prepare("DELETE FROM files WHERE disk_id = ?1 AND id = ?2")?;
         for p in &removed_paths {
-            del.execute(params![disk.0, p])?;
+            del.execute(params![disk.0, crate::keys::file_key(&uid, p).as_slice()])?;
         }
     }
     for p in removed_paths.iter().take(MAX_LISTED * 2) {
@@ -1351,7 +1405,7 @@ fn load_known(conn: &Connection, disk: DiskId) -> Result<HashMap<String, Known>,
 fn flush(
     conn: &mut Connection,
     disk: DiskId,
-    run_id: i64,
+    uid: &str,
     files: &[FoundFile],
     pending: &mut Vec<Hashed>,
 ) -> Result<(), CatalogError> {
@@ -1360,16 +1414,17 @@ fn flush(
         let mut st = tx.prepare(UPSERT)?;
         for (idx, hash, phash, partial) in pending.iter() {
             let f = &files[*idx];
+            let (id, dir_id) = crate::keys::file_and_dir(uid, &f.rel);
             st.execute(params![
                 disk.0,
+                id.as_slice(),
+                dir_id.as_slice(),
                 f.rel,
-                parent_of(&f.rel),
                 f.size as i64,
                 f.mtime_ns,
                 hash.as_slice(),
                 f.ino as i64,
                 f.nlink as i64,
-                run_id,
                 phash.as_ref().map(|p| p.as_slice()),
                 partial,
             ])?;
@@ -1773,22 +1828,20 @@ fn load_prior(conn: &Connection, disk: DiskId) -> Result<Prior, CatalogError> {
         }
     }
     {
-        let mut st = conn.prepare(
-            "SELECT path, dir, size, mtime_ns, ino, nlink FROM files WHERE disk_id = ?1",
-        )?;
+        let mut st =
+            conn.prepare("SELECT path, size, mtime_ns, ino, nlink FROM files WHERE disk_id = ?1")?;
         let rows = st.query_map([disk.0], |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
+                r.get::<_, i64>(1)?,
                 r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
+                r.get::<_, Option<i64>>(3)?,
                 r.get::<_, Option<i64>>(4)?,
-                r.get::<_, Option<i64>>(5)?,
             ))
         })?;
         for row in rows {
-            let (path, dir, size, mtime_ns, ino, nlink) = row?;
-            let dir = dir.unwrap_or_else(|| parent_of(&path).to_string());
+            let (path, size, mtime_ns, ino, nlink) = row?;
+            let dir = parent_of(&path).to_string();
             prior.files.entry(dir).or_default().push(FoundFile {
                 rel: path,
                 size: size.max(0) as u64,
@@ -2444,31 +2497,32 @@ mod tests {
         let (_d, disk, mut cat, id) = setup();
         fs::write(disk.path().join("f.txt"), b"hello").unwrap();
         sync(&mut cat, id, disk.path(), false);
-        // Make the stored row differ in what the walk would see (inode and links),
-        // and mark it so a rewrite shows.
+        // Log every update of a file row, so a rewrite shows.
         cat.conn
-            .execute("UPDATE files SET ino = 1, nlink = 1, seen_run = -7", [])
+            .execute_batch(
+                "CREATE TEMP TABLE rewrites (n INTEGER);
+                 CREATE TEMP TRIGGER log_rewrite AFTER UPDATE ON files
+                 BEGIN INSERT INTO rewrites VALUES (1); END;
+                 UPDATE files SET ino = 1, nlink = 1;
+                 DELETE FROM rewrites;",
+            )
             .unwrap();
+        let rewrites = |cat: &Catalog| -> i64 {
+            cat.conn
+                .query_row("SELECT COUNT(*) FROM rewrites", [], |r| r.get(0))
+                .unwrap()
+        };
         let report = sync(&mut cat, id, disk.path(), false);
         assert_eq!((report.stats.added, report.stats.modified), (0, 0));
-        let (ino, seen): (i64, i64) = cat
+        let ino: i64 = cat
             .conn
-            .query_row("SELECT ino, seen_run FROM files", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row("SELECT ino FROM files", [], |r| r.get(0))
             .unwrap();
         assert_ne!(ino, 1, "the moved inode is saved again");
-        assert_ne!(seen, -7);
+        assert_eq!(rewrites(&cat), 1);
         // Same inode now: the row is left alone.
-        cat.conn
-            .execute("UPDATE files SET seen_run = -7", [])
-            .unwrap();
         sync(&mut cat, id, disk.path(), false);
-        let seen: i64 = cat
-            .conn
-            .query_row("SELECT seen_run FROM files", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(seen, -7, "an unchanged row is not written again");
+        assert_eq!(rewrites(&cat), 1, "an unchanged row is not written again");
     }
 
     #[test]
@@ -3199,35 +3253,247 @@ mod tests {
         assert_eq!(nlink, 2);
     }
 
+    /// A catalog as version 7 wrote it: rows keyed by path, a `dir` column, `seen_run`.
+    fn write_v7_catalog(db: &Path) {
+        let conn = Connection::open(db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE disks (id INTEGER PRIMARY KEY, label TEXT NOT NULL UNIQUE,
+               fs_uuid TEXT, fs_label TEXT, fs_type TEXT, drive_serial TEXT, wwn TEXT,
+               model TEXT, size_bytes INTEGER, added INTEGER NOT NULL, last_scanned INTEGER);
+             CREATE TABLE files (disk_id INTEGER NOT NULL, path TEXT NOT NULL,
+               size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, hash BLOB NOT NULL,
+               PRIMARY KEY (disk_id, path)) WITHOUT ROWID;
+             INSERT INTO disks (id, label, fs_uuid, added) VALUES (1, 'old', 'AAAA-1111', 0);
+             INSERT INTO disks (id, label, added) VALUES (2, 'plain', 0);
+             INSERT INTO files VALUES (1, 'photos/a.jpg', 5, 1, x'00');
+             INSERT INTO files VALUES (1, 'photos/b.jpg', 6, 2, x'01');
+             INSERT INTO files VALUES (1, 'top.txt', 7, 3, x'02');
+             INSERT INTO files VALUES (2, 'photos/a.jpg', 8, 4, x'03');",
+        )
+        .unwrap();
+    }
+
     #[test]
-    fn old_catalogs_are_upgraded_in_place() {
+    fn old_catalogs_are_upgraded_in_place_and_keep_a_backup() {
         let data = tempdir().unwrap();
         let db = data.path().join("old.db");
-        {
-            let conn = Connection::open(&db).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE disks (id INTEGER PRIMARY KEY, label TEXT NOT NULL UNIQUE,
-                   fs_uuid TEXT, fs_label TEXT, fs_type TEXT, drive_serial TEXT, wwn TEXT,
-                   model TEXT, size_bytes INTEGER, added INTEGER NOT NULL, last_scanned INTEGER);
-                 CREATE TABLE files (disk_id INTEGER NOT NULL, path TEXT NOT NULL,
-                   size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, hash BLOB NOT NULL,
-                   PRIMARY KEY (disk_id, path)) WITHOUT ROWID;
-                 INSERT INTO disks (id, label, added) VALUES (1, 'old', 0);
-                 INSERT INTO files VALUES (1, 'photos/a.jpg', 5, 1, x'00');",
-            )
+        write_v7_catalog(&db);
+        assert!(crate::upgrade::upgrade_needed(&db));
+
+        let seen = std::cell::Cell::new((0u64, 0u64));
+        let cat = Catalog::open_with_progress(&db, &|done, total| seen.set((done, total))).unwrap();
+        assert_eq!(seen.get(), (4, 4), "progress ends at the full count");
+        assert!(!crate::upgrade::upgrade_needed(&db));
+        assert!(
+            crate::upgrade::backup_path(&db).is_file(),
+            "the old catalog is kept"
+        );
+        let version: i64 = cat
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        }
-        let cat = Catalog::open(&db).unwrap();
-        let dir: String = cat
+        assert_eq!(version, 8);
+
+        // A disk's key comes from its filesystem UUID, or its name when it has none,
+        // and each row is keyed by that and its path.
+        let uid: String = cat
+            .conn
+            .query_row("SELECT uid FROM disks WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(uid, crate::keys::disk_key("AAAA-1111"));
+        let plain: String = cat
+            .conn
+            .query_row("SELECT uid FROM disks WHERE id = 2", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(plain, crate::keys::disk_key("plain"));
+        let (id, dir_id): (Vec<u8>, Vec<u8>) = cat
             .conn
             .query_row(
-                "SELECT dir FROM files WHERE path = 'photos/a.jpg'",
+                "SELECT id, dir_id FROM files WHERE disk_id = 1 AND path = 'photos/a.jpg'",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(dir, "photos");
-        assert_eq!(cat.list_disks().unwrap().len(), 1);
+        assert_eq!(id, crate::keys::file_key(&uid, "photos/a.jpg"));
+        assert_eq!(dir_id, crate::keys::dir_key(&uid, "photos"));
+
+        // Everything still reads: the same names in the same folders, per disk.
+        let photos = cat.list_dir(DiskId(1), "photos", 0, 10).unwrap();
+        assert_eq!(photos.entries.len(), 2);
+        assert_eq!(cat.list_dir(DiskId(1), "", 0, 10).unwrap().total_files, 1);
+        assert_eq!(
+            cat.list_dir(DiskId(2), "photos", 0, 10)
+                .unwrap()
+                .total_files,
+            1
+        );
+        assert_eq!(cat.search("top.txt", 10).unwrap().len(), 1);
+        assert_eq!(cat.list_disks().unwrap().len(), 2);
+        drop(cat);
+
+        // Opening it again changes nothing and makes no second copy.
+        fs::remove_file(crate::upgrade::backup_path(&db)).unwrap();
+        let cat = Catalog::open(&db).unwrap();
+        assert!(!crate::upgrade::backup_path(&db).exists());
+        assert_eq!(
+            cat.list_dir(DiskId(1), "photos", 0, 10)
+                .unwrap()
+                .entries
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_failed_backup_leaves_the_old_catalog_untouched() {
+        let data = tempdir().unwrap();
+        let db = data.path().join("old.db");
+        write_v7_catalog(&db);
+        // A folder where the backup file must go makes the copy fail.
+        fs::create_dir(crate::upgrade::backup_path(&db)).unwrap();
+        assert!(Catalog::open(&db).is_err());
+        assert!(crate::upgrade::upgrade_needed(&db), "still the old layout");
+        let conn = Connection::open(&db).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 4, "no row was lost");
+    }
+
+    #[test]
+    fn a_folder_scanned_below_its_mount_keeps_the_offset() {
+        let m = Path::new("/home");
+        assert_eq!(root_offset(m, Path::new("/home/me")), "me");
+        assert_eq!(
+            root_offset(m, Path::new("/home/me/Pictures")),
+            "me/Pictures"
+        );
+        assert_eq!(root_offset(m, Path::new("/home")), "");
+        assert_eq!(root_offset(m, Path::new("/elsewhere")), "");
+    }
+
+    #[test]
+    fn quick_searches_can_stay_inside_one_folder() {
+        use crate::catalog::Suggestion;
+        let (_d, disk, mut cat, id) = setup();
+        for (rel, body) in [
+            ("in/big.iso", "x".repeat(900)),
+            ("in/sub/copy1.txt", "same".repeat(50)),
+            ("in/sub/copy2.txt", "same".repeat(50)),
+            ("out/huge.iso", "y".repeat(5000)),
+            ("out/copy3.txt", "same".repeat(50)),
+        ] {
+            let p = disk.path().join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        }
+        fs::create_dir_all(disk.path().join("in/empty")).unwrap();
+        fs::create_dir_all(disk.path().join("out/empty2")).unwrap();
+        sync(&mut cat, id, disk.path(), false);
+        let paths = |v: Vec<crate::catalog::DirEntry>| -> Vec<String> {
+            v.into_iter().map(|e| e.path).collect()
+        };
+        let big = paths(
+            cat.suggested_in(id, "in", Suggestion::LargeFiles, 10)
+                .unwrap(),
+        );
+        assert!(big.iter().all(|p| p.starts_with("in/")), "{big:?}");
+        assert_eq!(big[0], "in/big.iso", "biggest inside, not on the disk");
+        let isos = paths(
+            cat.suggested_in(id, "in", Suggestion::Category(FileCategory::DiskImages), 10)
+                .unwrap(),
+        );
+        assert_eq!(isos, ["in/big.iso"]);
+        let dups = paths(
+            cat.suggested_in(id, "in", Suggestion::Duplicates, 10)
+                .unwrap(),
+        );
+        assert_eq!(dups.len(), 2, "out/copy3.txt is not counted: {dups:?}");
+        let report = cat.duplicate_groups_in(id, "in", 10).unwrap();
+        assert_eq!(report.groups.len(), 1);
+        assert_eq!(report.groups[0].paths.len(), 2);
+        let folders = paths(
+            cat.suggested_in(id, "in", Suggestion::LargeFolders, 10)
+                .unwrap(),
+        );
+        assert!(folders.iter().all(|p| p.starts_with("in/")), "{folders:?}");
+        let empties = paths(
+            cat.suggested_in(id, "in", Suggestion::EmptyFolders, 10)
+                .unwrap(),
+        );
+        assert_eq!(empties, ["in/empty"]);
+        let dense = cat.dense_folders_in(id, "in", 2, 10).unwrap();
+        assert_eq!(dense.len(), 1, "only in/sub has two files");
+        assert_eq!(dense[0].path, "in/sub");
+        assert_eq!(cat.dense_folders_in(id, "out", 2, 10).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_folder_listing_can_be_sorted_by_name_size_or_date() {
+        use crate::catalog::{Sort, SortBy};
+        let (_d, disk, mut cat, id) = setup();
+        let root = disk.path();
+        fs::write(root.join("b.txt"), "x".repeat(10)).unwrap();
+        fs::write(root.join("A.txt"), "x".repeat(300)).unwrap();
+        fs::write(root.join("c.txt"), "x".repeat(50)).unwrap();
+        fs::create_dir(root.join("small")).unwrap();
+        fs::write(root.join("small/f"), "x").unwrap();
+        fs::create_dir(root.join("Big")).unwrap();
+        fs::write(root.join("Big/f"), "x".repeat(5000)).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+        fs::File::options()
+            .write(true)
+            .open(root.join("c.txt"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        sync(&mut cat, id, root, false);
+        let names = |sort: Sort, offset: usize, limit: usize| -> Vec<String> {
+            cat.list_dir_sorted(id, "", offset, limit, sort)
+                .unwrap()
+                .entries
+                .into_iter()
+                .map(|e| e.name)
+                .collect()
+        };
+        let by = |by, descending| Sort { by, descending };
+        assert_eq!(
+            names(by(SortBy::Name, false), 0, 10),
+            ["Big", "small", "A.txt", "b.txt", "c.txt"]
+        );
+        assert_eq!(
+            names(by(SortBy::Name, true), 0, 10),
+            ["small", "Big", "c.txt", "b.txt", "A.txt"]
+        );
+        assert_eq!(
+            names(by(SortBy::Size, true), 0, 10),
+            ["Big", "small", "A.txt", "c.txt", "b.txt"]
+        );
+        assert_eq!(
+            names(by(SortBy::Size, false), 0, 10),
+            ["small", "Big", "b.txt", "c.txt", "A.txt"]
+        );
+        let newest_first = names(by(SortBy::Modified, true), 0, 10);
+        assert_eq!(
+            newest_first.last().unwrap(),
+            "c.txt",
+            "the file given an old date is last"
+        );
+        // Pages follow the same order: the second file is the same one either way.
+        let page2 = names(by(SortBy::Size, true), 1, 1);
+        assert_eq!(page2.last().unwrap(), "c.txt");
+    }
+
+    #[test]
+    fn a_moved_file_is_a_new_row_and_the_old_one_goes() {
+        let (_d, disk, mut cat, id) = setup();
+        fs::write(disk.path().join("a.txt"), b"same bytes").unwrap();
+        fs::create_dir(disk.path().join("sub")).unwrap();
+        sync(&mut cat, id, disk.path(), false);
+        fs::rename(disk.path().join("a.txt"), disk.path().join("sub/a.txt")).unwrap();
+        let report = sync(&mut cat, id, disk.path(), false);
+        assert_eq!((report.stats.added, report.stats.removed), (1, 1));
+        assert!(!has(&cat, "a.txt") && has(&cat, "sub/a.txt"));
     }
 
     /// Scale check, not part of the normal run:
@@ -3254,8 +3520,8 @@ mod tests {
         for d in 1..=DISKS {
             cat.conn
                 .execute(
-                    "INSERT INTO disks (id, label, added) VALUES (?1, ?2, 0)",
-                    params![d, format!("disk{d}")],
+                    "INSERT INTO disks (id, label, added, uid) VALUES (?1, ?2, 0, ?3)",
+                    params![d, format!("disk{d}"), format!("disk{d}")],
                 )
                 .unwrap();
             let tx = cat.conn.transaction().unwrap();
@@ -3281,15 +3547,16 @@ mod tests {
                         sample_hash = hash.to_vec();
                         sample_dir = dirp.clone();
                     }
+                    let (id, dir_id) = crate::keys::file_and_dir(&format!("disk{d}"), &path);
                     st.execute(params![
                         d,
+                        id.as_slice(),
+                        dir_id.as_slice(),
                         path,
-                        dirp,
                         4_000_000i64,
                         n as i64,
                         hash.as_slice(),
                         n as i64,
-                        1i64,
                         1i64,
                         Option::<&[u8]>::None,
                         0i64
@@ -3323,13 +3590,10 @@ mod tests {
             cat.search(&hex_of(&sample_hash), 100).unwrap().len()
         });
         time("folder listing (one folder)", &mut || {
-            let mut st = cat
-                .conn
-                .prepare("SELECT path, size FROM files WHERE disk_id = 2 AND dir = ?1")
-                .unwrap();
-            st.query_map([&sample_dir], |r| r.get::<_, String>(0))
+            cat.list_dir(DiskId(2), &sample_dir, 0, 1000)
                 .unwrap()
-                .count()
+                .entries
+                .len()
         });
         time("name search, rare word (full scan)", &mut || {
             cat.search("needle", 100).unwrap().len()
