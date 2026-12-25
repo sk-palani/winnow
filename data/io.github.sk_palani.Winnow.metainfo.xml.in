@@ -32,6 +32,19 @@
   <url type="vcs-browser">https://github.com/sk-palani/winnow</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.0" date="2026-12-25">
+      <description>
+        <p>A start screen, a much smaller catalog, and faster ways to keep it current:</p>
+        <ul>
+          <li>New start screen: the disk catalog and the duplicate finder side by side, with search across every disk and the disks that are plugged in</li>
+          <li>The catalog takes about 60% less space. The first start after updating rewrites it once and keeps a copy of the old one</li>
+          <li>Quick Resync looks only in folders whose date changed, and Rescan re-reads a single folder</li>
+          <li>Browsing a disk: sort, search inside a folder, and quick lists such as Large Files and Dense Folders now work within the open folder</li>
+          <li>Fix: Open in Files and Find Duplicates in These Folders for a folder catalogued below its mount point (resync once to fix an existing disk)</li>
+          <li>Disks that are plugged in or unplugged show up without restarting</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-12-19">
       <description>
         <p>Fixes and small additions:</p>
