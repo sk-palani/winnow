@@ -201,6 +201,7 @@ Extent scale: **Generated** = written mostly by AI · **Assisted** = human-writt
 | 2026-12-25 | M9 | `crates/winnow-gtk/src/catalog_ui/home.rs`, `catalog_ui.rs`, `window.rs`, `docs/screens/make_screens.py` (+ regenerated screens) | Home start screen (wireframe 0): Disk Catalog and Find Duplicates cards with live catalog status, search across every disk, plugged-in disks with Browse / Sync, Saved Sessions and Recent Scans moved here from Welcome. The Disks page can start already searching, browsing or syncing (`StartAt`). Welcome is now the Find Duplicates start page; back-to-start falls back to Home | Generated | ☐ |
 | 2026-12-25 | M9 | `crates/winnow-gtk/src/catalog_ui/home.rs` | Home: the two cards sit side by side in a wide window (card text wraps at 30 characters, content column up to 900 px) and stack in a narrow one | Generated | ☐ |
 | 2026-12-25 | M9 | `README.md`, `docs/ARCHITECTURE.md` | README: mentions the disk catalog and browsing, new Home / Browse screenshots; ARCHITECTURE: catalog layout v8 (row keys, `uid`, `root_rel`, upgrade), `keys` and `upgrade` modules, Home page | Generated | ☐ |
+| 2026-12-25 | M9 | `Cargo.toml`, `Cargo.lock`, `meson.build`, `packaging/arch/PKGBUILD`, `data/io.github.sk_palani.Winnow.metainfo.xml.in` | Version 0.2.0 and its release notes | Generated | ☐ |
 
 ## Summary for the Flathub PR (fill in before submitting)
 > Approximate share of AI-generated code: __%. Affected areas: __. Everything was reviewed and tested by the maintainer. The manifest and this submission were written by hand.

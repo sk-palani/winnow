@@ -2346,7 +2346,7 @@ dependencies = [
 
 [[package]]
 name = "winnow-cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2359,7 +2359,7 @@ dependencies = [
 
 [[package]]
 name = "winnow-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "blake3",
@@ -2381,7 +2381,7 @@ dependencies = [
 
 [[package]]
 name = "winnow-gtk"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-channel",
