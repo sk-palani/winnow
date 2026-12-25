@@ -155,3 +155,12 @@ cargo build --workspace --no-default-features
 ```
 
 To remove it from the source for good, delete `crates/winnow-cli/src/elevated.rs`, `crates/winnow-cli/tests/elevated.rs`, `crates/winnow-gtk/src/elevated.rs`, the `#[cfg(feature = "elevated")]` blocks in `crates/winnow-gtk/src/catalog_ui.rs` and `catalog_ui/browse.rs`, the `ElevatedScan` command in `winnow-cli/src/main.rs`, and the `[features]` tables and `libc` dependency.
+
+## Making a release
+
+1. Bump the version in `Cargo.toml` (then `cargo check` for `Cargo.lock`), `meson.build` and `packaging/arch/PKGBUILD`, and add a `<release>` entry with its notes at the top of the list in `data/io.github.sk_palani.Winnow.metainfo.xml.in`. The `release notes` CI job fails if the current version has no entry.
+2. Merge that, then tag it: `git tag -a v0.2.0 -m "Winnow 0.2.0" && git push origin v0.2.0`.
+3. The **Release** workflow checks the three versions agree with the tag, builds the Flatpak bundle, and creates a **draft** GitHub release. Its notes are written from the metainfo entry (`scripts/release-notes.py`), with install steps, the bundle's SHA-256 and a link to the changes since the previous tag.
+4. Check the draft, then publish it. For the AUR, run `updpkgsums` once the tag exists.
+
+Try the notes locally: `python3 scripts/release-notes.py 0.2.0 --repo sk-palani/winnow --prev v0.1.1`.
