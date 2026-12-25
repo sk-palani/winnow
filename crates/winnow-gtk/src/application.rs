@@ -44,10 +44,14 @@ mod imp {
             crate::volumes::watch();
             let app = self.obj();
             app.set_accels_for_action("win.preferences", &["<Control>comma"]);
-            let window = app
-                .active_window()
-                .unwrap_or_else(|| WinnowWindow::new(app.upcast_ref()).upcast());
-            window.present();
+            if let Some(window) = app.active_window() {
+                window.present();
+                return;
+            }
+            let handle = app.clone();
+            crate::upgrade_ui::run_then(app.upcast_ref(), move || {
+                WinnowWindow::new(handle.upcast_ref()).present();
+            });
         }
     }
 

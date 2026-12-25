@@ -10,8 +10,8 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{gio, glib};
 use winnow_core::{
-    find_mount, Catalog, DirEntry, DirPage, DiskId, DuplicateReport, FileCategory, SearchHit,
-    Suggestion,
+    find_mount, Catalog, DirEntry, DirPage, DiskId, DuplicateReport, FileCategory, SearchHit, Sort,
+    SortBy, Suggestion,
 };
 
 use super::{when, Toast};
@@ -52,6 +52,12 @@ pub(super) struct Browse {
     rescan: gtk::MenuButton,
     /// Starts that rescan: (folder below the disk root, with subfolders).
     rescan_hook: RefCell<Option<RescanHook>>,
+    /// How listings and results are ordered (the Sort menu).
+    sort: Cell<Sort>,
+    sort_btn: gtk::MenuButton,
+    /// The results on show, kept so a new sort order can rearrange them in place.
+    last_hits: RefCell<Option<Vec<SearchHit>>>,
+    last_found: RefCell<Option<(String, Suggestion, Vec<DirEntry>)>>,
     /// The suggested search being shown, with a way to leave it.
     active: gtk::Box,
     active_label: gtk::Label,
@@ -151,6 +157,28 @@ const SUGGESTIONS: &[(&str, Suggestion)] = &[
     ("Unreadable", Suggestion::Unreadable),
 ];
 
+/// The orders in the Sort menu: label and action id.
+const SORT_ORDERS: [(&str, &str); 6] = [
+    ("A–Z", "az"),
+    ("Z–A", "za"),
+    ("Last Modified", "new"),
+    ("First Modified", "old"),
+    ("Largest First", "big"),
+    ("Smallest First", "small"),
+];
+
+fn sort_of(id: &str) -> Sort {
+    let (by, descending) = match id {
+        "za" => (SortBy::Name, true),
+        "new" => (SortBy::Modified, true),
+        "old" => (SortBy::Modified, false),
+        "big" => (SortBy::Size, true),
+        "small" => (SortBy::Size, false),
+        _ => (SortBy::Name, false),
+    };
+    Sort { by, descending }
+}
+
 impl Browse {
     pub(super) fn new(
         disk: DiskId,
@@ -176,12 +204,7 @@ impl Browse {
             "Open this folder in Files (disk must be plugged in)",
         );
         let rescan = gtk::MenuButton::new();
-        rescan.set_child(Some(
-            &adw::ButtonContent::builder()
-                .icon_name("view-refresh-symbolic")
-                .label("Rescan")
-                .build(),
-        ));
+        rescan.set_icon_name("view-refresh-symbolic");
         rescan.set_valign(gtk::Align::Center);
         rescan.set_tooltip_text(Some(
             "Read this folder on the disk again, without syncing the whole disk (disk must be plugged in)",
@@ -194,6 +217,17 @@ impl Browse {
         );
         rescan_menu.append(Some("This Folder Only"), Some("rescan.here"));
         rescan.set_menu_model(Some(&rescan_menu));
+        let sort_btn = gtk::MenuButton::new();
+        sort_btn.set_icon_name("view-sort-descending-symbolic");
+        sort_btn.set_valign(gtk::Align::Center);
+        sort_btn.set_tooltip_text(Some("Change the order of the list"));
+        sort_btn.update_property(&[gtk::accessible::Property::Label("Sort the list")]);
+        // One list of orders, as the file manager has it.
+        let sort_menu = gio::Menu::new();
+        for (label, id) in SORT_ORDERS {
+            sort_menu.append(Some(label), Some(&format!("sort.order::{id}")));
+        }
+        sort_btn.set_menu_model(Some(&sort_menu));
         let back = gtk::Button::from_icon_name("go-previous-symbolic");
         back.add_css_class("flat");
         back.set_tooltip_text(Some("Back (Alt+Left)"));
@@ -204,13 +238,8 @@ impl Browse {
         let path_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         path_row.append(&back);
         path_row.append(&crumb_scroll);
-        let tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        tools.set_halign(gtk::Align::End);
-        tools.append(&rescan);
-        tools.append(&open_files);
         let top = gtk::Box::new(gtk::Orientation::Vertical, 6);
         top.append(&path_row);
-        top.append(&tools);
 
         let search = gtk::SearchEntry::new();
         search.set_placeholder_text(Some("Search this disk (words, * and ? work)"));
@@ -279,8 +308,16 @@ impl Browse {
         scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
         scroll.set_child(Some(&inner));
 
+        // The search box and the tools share a line, as in the file manager.
+        let search_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        search.set_hexpand(true);
+        search_row.append(&search);
+        search_row.append(&sort_btn);
+        search_row.append(&rescan);
+        search_row.append(&open_files);
+
         widget.append(&top);
-        widget.append(&search);
+        widget.append(&search_row);
         widget.append(&chips);
         widget.append(&active);
         widget.append(&scroll);
@@ -303,6 +340,10 @@ impl Browse {
             open_files,
             rescan,
             rescan_hook: RefCell::new(None),
+            sort: Cell::new(Sort::default()),
+            sort_btn,
+            last_hits: RefCell::new(None),
+            last_found: RefCell::new(None),
             active,
             active_label,
             groups,
@@ -340,6 +381,26 @@ impl Browse {
             actions.add_action(&a);
         }
         b.rescan.insert_action_group("rescan", Some(&actions));
+
+        // The Sort menu: one radio list.
+        let sort_actions = gio::SimpleActionGroup::new();
+        let order = gio::SimpleAction::new_stateful(
+            "order",
+            Some(glib::VariantTy::STRING),
+            &"az".to_variant(),
+        );
+        {
+            let (w, a) = (b.clone(), order.clone());
+            order.connect_activate(move |_, v| {
+                let Some(v) = v.and_then(|v| v.str().map(str::to_string)) else {
+                    return;
+                };
+                a.set_state(&v.to_variant());
+                w.set_sort(sort_of(&v));
+            });
+        }
+        sort_actions.add_action(&order);
+        b.sort_btn.insert_action_group("sort", Some(&sort_actions));
 
         let w = b.clone();
         b.back.connect_clicked(move |_| w.go_back());
@@ -454,6 +515,13 @@ impl Browse {
             View::Dir(dir) => {
                 self.search.set_text("");
                 self.active.set_visible(false);
+                let place = match dir.rsplit('/').next() {
+                    Some(name) if !name.is_empty() => {
+                        format!("Search in {name} (words, * and ? work)")
+                    }
+                    _ => "Search this disk (words, * and ? work)".to_string(),
+                };
+                self.search.set_placeholder_text(Some(&place));
                 *self.dir.borrow_mut() = dir;
                 self.load_dir(false);
             }
@@ -566,9 +634,10 @@ impl Browse {
         let (disk, this) = (self.disk, self.clone());
         let (tx, rx) = async_channel::bounded::<Result<DirPage, String>>(1);
         let d = dir.clone();
+        let sort = self.sort.get();
         gio::spawn_blocking(move || {
             let page = Catalog::open_default()
-                .and_then(|c| c.list_dir(disk, &d, offset, PAGE))
+                .and_then(|c| c.list_dir_sorted(disk, &d, offset, PAGE, sort))
                 .map_err(|e| e.to_string());
             let _ = tx.send_blocking(page);
         });
@@ -583,6 +652,43 @@ impl Browse {
                 Err(e) => (this.toast)(&format!("Could not read the folder: {e}")),
             }
         });
+    }
+
+    /// Apply a new order: a folder is read again in that order; results already on
+    /// show are rearranged where they are.
+    fn set_sort(self: &Rc<Self>, sort: Sort) {
+        self.sort.set(sort);
+        let name = |p: &str| p.rsplit('/').next().unwrap_or(p).to_lowercase();
+        let hits = self.last_hits.borrow().clone();
+        if let Some(mut hits) = hits {
+            match sort.by {
+                SortBy::Name => hits.sort_by_key(|h| name(&h.path)),
+                SortBy::Size => hits.sort_by_key(|h| h.size),
+                // Search results carry no date: keep their order.
+                SortBy::Modified => return,
+            }
+            if sort.descending {
+                hits.reverse();
+            }
+            self.fill_hits(&hits);
+            return;
+        }
+        let found = self.last_found.borrow().clone();
+        if let Some((title, what, mut found)) = found {
+            match sort.by {
+                SortBy::Name => found.sort_by_key(|e| e.name.to_lowercase()),
+                SortBy::Size => found.sort_by_key(|e| e.size),
+                SortBy::Modified => found.sort_by_key(|e| e.mtime_ns),
+            }
+            if sort.descending {
+                found.reverse();
+            }
+            self.fill_found(&title, what, &found);
+            return;
+        }
+        if self.search.text().is_empty() && matches!(*self.view.borrow(), View::Dir(_)) {
+            self.load_dir(false);
+        }
     }
 
     fn fill_dir(self: &Rc<Self>, page: DirPage, append: bool) {
@@ -690,12 +796,15 @@ impl Browse {
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
         self.begin_load(true);
-        self.draw_crumbs("");
+        let here = self.dir.borrow().clone();
+        self.draw_crumbs(&here);
         let (disk, this) = (self.disk, self.clone());
+        // Inside a folder the search stays inside it; at the top it covers the disk.
+        let folder = self.dir.borrow().clone();
         let (tx, rx) = async_channel::bounded::<Result<Vec<SearchHit>, String>>(1);
         gio::spawn_blocking(move || {
             let hits = Catalog::open_default()
-                .and_then(|c| c.search_in(Some(disk), &query, 300))
+                .and_then(|c| c.search_under(disk, &folder, &query, 300))
                 .map_err(|e| e.to_string());
             let _ = tx.send_blocking(hits);
         });
@@ -721,8 +830,14 @@ impl Browse {
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
         self.begin_load(true);
-        self.draw_crumbs("");
-        self.active_label.set_text(name);
+        let here = self.dir.borrow().clone();
+        self.draw_crumbs(&here);
+        // The chips work on the folder you are in, not the whole disk.
+        let folder = self.dir.borrow().clone();
+        match folder.rsplit('/').next().filter(|n| !n.is_empty()) {
+            Some(n) => self.active_label.set_text(&format!("{name} in {n}")),
+            None => self.active_label.set_text(name),
+        }
         self.active.set_visible(true);
         let (disk, this) = (self.disk, self.clone());
         if what == Suggestion::Duplicates {
@@ -730,7 +845,7 @@ impl Browse {
             let (tx, rx) = async_channel::bounded::<Result<DuplicateReport, String>>(1);
             gio::spawn_blocking(move || {
                 let found = Catalog::open_default()
-                    .and_then(|c| c.duplicate_groups(disk, 200))
+                    .and_then(|c| c.duplicate_groups_in(disk, &folder, 200))
                     .map_err(|e| e.to_string());
                 let _ = tx.send_blocking(found);
             });
@@ -753,8 +868,8 @@ impl Browse {
         gio::spawn_blocking(move || {
             let found = Catalog::open_default()
                 .and_then(|c| match what {
-                    Suggestion::DenseFolders => c.dense_folders(disk, dense_from, 300),
-                    _ => c.suggested(disk, what, 300),
+                    Suggestion::DenseFolders => c.dense_folders_in(disk, &folder, dense_from, 300),
+                    _ => c.suggested_in(disk, &folder, what, 300),
                 })
                 .map_err(|e| e.to_string());
             let _ = tx.send_blocking(found);
@@ -841,6 +956,7 @@ impl Browse {
 
     fn fill_found(self: &Rc<Self>, name: &str, what: Suggestion, found: &[DirEntry]) {
         self.clear();
+        *self.last_found.borrow_mut() = Some((name.to_string(), what, found.to_vec()));
         self.more.set_visible(false);
         for e in found {
             let parent = e.path.rsplit_once('/').map_or("", |p| p.0).to_string();
@@ -921,7 +1037,16 @@ impl Browse {
         self.offer_admin(matches!(what, Suggestion::Unreadable) && !found.is_empty());
         self.note.set_visible(true);
         self.note.set_text(&if found.is_empty() {
-            format!("Nothing on this disk matches “{name}”.")
+            match self
+                .dir
+                .borrow()
+                .rsplit('/')
+                .next()
+                .filter(|n| !n.is_empty())
+            {
+                Some(folder) => format!("Nothing in {folder} matches “{name}”."),
+                None => format!("Nothing on this disk matches “{name}”."),
+            }
         } else if matches!(what, Suggestion::Unreadable) {
             format!(
                 "{} item{} the last scan could not read. Nothing inside them is recorded. \
@@ -944,6 +1069,7 @@ impl Browse {
 
     fn fill_hits(self: &Rc<Self>, hits: &[SearchHit]) {
         self.clear();
+        *self.last_hits.borrow_mut() = Some(hits.to_vec());
         self.more.set_visible(false);
         for hit in hits {
             let (dir, name) = match hit.path.rsplit_once('/') {
@@ -985,6 +1111,8 @@ impl Browse {
     }
 
     fn clear(&self) {
+        *self.last_hits.borrow_mut() = None;
+        *self.last_found.borrow_mut() = None;
         self.offer_admin(false);
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);

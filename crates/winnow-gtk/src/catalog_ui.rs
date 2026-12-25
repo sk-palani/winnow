@@ -1431,6 +1431,7 @@ fn run_search(ctx: &Rc<Disks>) {
         extensions: chosen.extensions,
         exclude_extensions: chosen.exclude_extensions,
         disks,
+        folder: None,
     };
     if filter.is_empty() {
         ctx.results_box.set_visible(false);
@@ -2376,6 +2377,22 @@ fn with_mount(
 /// plugged in but not mounted is mounted first, as the file manager would, so the
 /// "plugged in" badge and the actions that open its folders agree.
 async fn mounted_path(uuid: String) -> Result<PathBuf, String> {
+    let mount = mounted_filesystem(uuid.clone()).await?;
+    // A folder catalogued from below the mount point (say /home/me on /home) keeps
+    // its paths relative to that folder.
+    let rel = gio::spawn_blocking(move || {
+        Catalog::open_default()
+            .ok()
+            .and_then(|c| c.root_rel_for_uuid(&uuid))
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    Ok(mount.join(rel))
+}
+
+async fn mounted_filesystem(uuid: String) -> Result<PathBuf, String> {
     use winnow_core::MountPlan;
     let plan = gio::spawn_blocking(move || match find_mount(&uuid) {
         Some(m) => MountPlan::Use(m),
